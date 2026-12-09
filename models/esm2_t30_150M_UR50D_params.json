@@ -1,0 +1,16 @@
+{
+    "device": "cuda:2",
+    "random_seed": 0,
+    "dataset": "deeploc",
+    "n_epochs": 5,
+    "token_length": 512,
+    "batch_size": 32,
+    "learning_rate": 5e-05,
+    "weight_decay": 0.001,
+    "patience": null,
+    "validation_period": 1,
+    "pretrained_model": "facebook/esm2_t30_150M_UR50D",
+    "model_name": "esm2_t30_150M_UR50D",
+    "model_save_path": "/cta/users/odemirbilek/gitrepos/plm-evaluation-protein-types/plmeval/../models/esm2_t30_150M_UR50D",
+    "model_params_save_path": "/cta/users/odemirbilek/gitrepos/plm-evaluation-protein-types/plmeval/../models/esm2_t30_150M_UR50D_params.json"
+}
