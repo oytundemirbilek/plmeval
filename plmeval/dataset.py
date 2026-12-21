@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,7 @@ from torch.utils.data import Dataset
 ROOT_PATH = os.path.dirname(__file__)
 DATA_PATH = os.path.join(ROOT_PATH, "..", "datasets")
 PATH_TO_SEQUENCES = os.path.join(DATA_PATH, "string_human_sequences.csv")
+COLUMN_NAMES = ["protein_id1", "protein_id2", "protein_seq1", "protein_seq2", "label"]
 
 
 def batch_collate_tokenize(
@@ -41,7 +43,7 @@ def batch_collate_tokenize(
         inputs1["attention_mask"],
         inputs2["input_ids"],
         inputs2["attention_mask"],
-        torch.tensor(labels),
+        torch.tensor(labels, dtype=torch.float32),
         list(ids1),
         list(ids2),
     )
@@ -124,8 +126,8 @@ class ProteinInteractionDataset(Dataset):
             ).assign(label=0)
             self.selected_pairs = pd.concat(
                 [
-                    self.selected_pos_pairs[["protein_id1", "protein_id2", "label"]],
-                    self.selected_neg_pairs[["protein_id1", "protein_id2", "label"]],
+                    self.selected_pos_pairs[COLUMN_NAMES],
+                    self.selected_neg_pairs[COLUMN_NAMES],
                 ],
                 ignore_index=True,
             )
@@ -133,9 +135,7 @@ class ProteinInteractionDataset(Dataset):
             self.n_pairs_in_split = len(self.selected_pairs)
         elif mode == "inference":
             self.infer_data = self.read_inference_data()
-            self.selected_pairs = self.infer_data[
-                ["protein_id1", "protein_id2"]
-            ].assign(label=-1)
+            self.selected_pairs = self.infer_data.assign(label=-1)[COLUMN_NAMES]
             self.n_proteins_total = pd.concat(
                 [
                     self.selected_pairs[["protein_id1"]].rename(
@@ -152,8 +152,8 @@ class ProteinInteractionDataset(Dataset):
         """Get one sample."""
         protein_id1 = str(self.selected_pairs["protein_id1"].iat[index])
         protein_id2 = str(self.selected_pairs["protein_id2"].iat[index])
-        sequence1 = str(self.sequence_map_df.at[protein_id1, "sequence"])
-        sequence2 = str(self.sequence_map_df.at[protein_id2, "sequence"])
+        sequence1 = str(self.selected_pairs["protein_seq1"].iat[index])
+        sequence2 = str(self.selected_pairs["protein_seq2"].iat[index])
         label = int(self.selected_pairs["label"].iat[index])
         return protein_id1, protein_id2, sequence1, sequence2, label
 
@@ -234,7 +234,11 @@ class ProteinInteractionDataset(Dataset):
             A dataframe stores the positive data.
         """
         df = pd.read_csv(self.path_to_pos_data)
-        return df[df["combined_score"] >= self.min_confidence_pos]
+        return self.add_sequences(
+            df[df["combined_score"] >= self.min_confidence_pos]
+            .sample(frac=1, random_state=self.random_seed)
+            .reset_index(drop=True)
+        )
 
     def read_inference_data(self) -> pd.DataFrame:
         """Read and store inference data in a pandas dataframe.
@@ -245,10 +249,20 @@ class ProteinInteractionDataset(Dataset):
             A dataframe stores the inference data.
         """
         df = pd.read_csv(self.path_to_pos_data)
-        return df[
-            (df["combined_score"] >= self.min_confidence_infer)
-            & (df["combined_score"] <= self.max_confidence_infer)
-        ]
+        return self.add_sequences(
+            df[
+                (df["combined_score"] >= self.min_confidence_infer)
+                & (df["combined_score"] <= self.max_confidence_infer)
+            ]
+        )
+
+    def add_sequences(self, pairs_df: pd.DataFrame) -> pd.DataFrame:
+        """Add the sequence of both proteins of every pair."""
+        sequence_of_protein = self.sequence_map_df["sequence"]
+        return pairs_df.assign(
+            protein_seq1=pairs_df["protein_id1"].map(sequence_of_protein),
+            protein_seq2=pairs_df["protein_id2"].map(sequence_of_protein),
+        )
 
     def assign_pairs_to_split(
         self, pairs_df: pd.DataFrame, selected_ids: np.ndarray
@@ -312,14 +326,49 @@ class ProteinInteractionDataset(Dataset):
                 f"n_pairs_in_fold={self.n_pairs_in_split}/{self.n_pairs_total},\n"
                 f"n_proteins_in_fold={self.n_proteins_in_split}/{self.n_proteins_total},\n"
                 f"size of splits by protein: train={len(self.tr_proteins)}, validation={len(self.val_proteins)}, "
-                f"test={len(self.test_proteins)}"
+                f"test={len(self.test_proteins)}\n"
+                f"size of split by class label: positive={len(self.selected_pos_pairs)}, negative={len(self.selected_neg_pairs)}, "
             )
+
+
+class BalancedPairBatchSampler:
+    """Yield batches of n_per_class positive and n_per_class negative row indices."""
+
+    def __init__(
+        self,
+        dataset: ProteinInteractionDataset,
+        n_per_class: int = 4,
+        random_seed: int = 0,
+    ):
+        self.negative_indices = dataset.selected_pairs.index[
+            dataset.selected_pairs["label"] == 0
+        ].to_numpy()
+        positive_indices = dataset.selected_pairs.index[
+            dataset.selected_pairs["label"] == 1
+        ].to_numpy()
+        n_batches = len(positive_indices) // n_per_class
+
+        self.positive_batches = positive_indices[: n_batches * n_per_class].reshape(
+            n_batches, n_per_class
+        )
+        self.n_per_class = n_per_class
+        self.rng = np.random.default_rng(random_seed)
+
+    def __len__(self) -> int:
+        return len(self.positive_batches)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for positives in self.positive_batches:
+            negatives = self.rng.choice(
+                self.negative_indices, self.n_per_class, replace=False
+            )
+            yield positives.tolist() + negatives.tolist()
 
 
 if __name__ == "__main__":
     from torch.utils.data import DataLoader
 
-    dataset = ProteinInteractionDataset(
+    tr_dataset = ProteinInteractionDataset(
         path_to_pos_data="./datasets/string_ppi_human_physical.csv",
         path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
         mode="train",
@@ -327,14 +376,32 @@ if __name__ == "__main__":
         test_fraction=0.4,
         device="cuda:0",
     )
-    print(dataset)
-    # print(dataset.selected_proteins)
-    # print(dataset.selected_neg_pairs.head())
-    # print(dataset.selected_pos_pairs.head())
+    infer_dataset = ProteinInteractionDataset(
+        path_to_pos_data="./datasets/string_ppi_human_physical.csv",
+        path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
+        mode="inference",
+        val_fraction=0.1,
+        test_fraction=0.4,
+        device="cuda:0",
+    )
+    sampler = BalancedPairBatchSampler(tr_dataset, n_per_class=4)
+    print(tr_dataset)
+    print(infer_dataset)
+    print(tr_dataset.selected_proteins)
+    print(tr_dataset.selected_neg_pairs.head())
+    print(tr_dataset.selected_pos_pairs.head())
 
-    dataloader = DataLoader(dataset, batch_size=10)
-    id1, id2, seq1, seq2, label = next(iter(dataloader))
-    # print(acc_id)
-    # print(sequence)
-    # print(label)
-    # print(f"Sequence shape: {len(sequence)}, Label shape: {label.shape}")
+    tr_dataloader = DataLoader(tr_dataset, batch_sampler=sampler)
+    infer_dataloader = DataLoader(infer_dataset)
+    id1, id2, seq1, seq2, label = next(iter(tr_dataloader))
+    print(
+        f"Interaction: {id1}-{id2} Label: {label}, \n"
+        f"Sequence1: {seq1}, \n"
+        f"Sequence2: {seq2}, \n"
+    )
+    id1, id2, seq1, seq2, label = next(iter(infer_dataloader))
+    print(
+        f"Interaction: {id1}-{id2} Label: {label}, \n"
+        f"Sequence1: {seq1}, \n"
+        f"Sequence2: {seq2}, \n"
+    )
