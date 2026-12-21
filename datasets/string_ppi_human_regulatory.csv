@@ -1,4 +1,4 @@
-protein1,protein2,experimental,database,textmining,positive,negative,combined_score
+protein_id1,protein_id2,experimental,database,textmining,positive,negative,combined_score
 9606.ENSP00000000233,9606.ENSP00000281419,0,0,42,0,0,42
 9606.ENSP00000000412,9606.ENSP00000216124,0,750,0,0,0,750
 9606.ENSP00000001008,9606.ENSP00000219548,0,0,182,0,182,182
