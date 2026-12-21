@@ -53,8 +53,10 @@ class ProteinInteractionDataset(Dataset):
     def __init__(
         self,
         path_to_pos_data: str,
-        path_to_neg_data: str,
-        min_confidence: float = 700,
+        path_to_neg_data: str | None = None,
+        min_confidence_pos: float = 700,
+        min_confidence_infer: float = 400,
+        max_confidence_infer: float = 700,
         mode: str = "inference",
         val_fraction: float = 0.10,
         test_fraction: float = 0.40,
@@ -83,7 +85,9 @@ class ProteinInteractionDataset(Dataset):
         self.mode = mode
         self.path_to_pos_data = path_to_pos_data
         self.path_to_neg_data = path_to_neg_data
-        self.min_confidence = min_confidence
+        self.min_confidence_pos = min_confidence_pos
+        self.min_confidence_infer = min_confidence_infer
+        self.max_confidence_infer = max_confidence_infer
         self.val_fraction = val_fraction
         self.test_fraction = test_fraction
         if device is None:
@@ -92,13 +96,13 @@ class ProteinInteractionDataset(Dataset):
         self.random_seed = random_seed
 
         self.sequence_map_df = pd.read_csv(PATH_TO_SEQUENCES, index_col=0)
-        self.n_pairs_total = self.get_number_of_protein_pairs()
-        self.n_proteins_total = self.get_number_of_proteins()
 
         if mode != "inference":
             self.neg_data = self.read_negative_data()
             self.pos_data = self.read_positive_data()
             self.proteins_combined = self.combine_positive_negative_ids()
+            self.n_pairs_total = self.get_number_of_protein_pairs()
+            self.n_proteins_total = self.get_number_of_proteins()
             self.tr_proteins, self.val_proteins, self.test_proteins = (
                 self.get_fold_indices()
             )
@@ -125,10 +129,24 @@ class ProteinInteractionDataset(Dataset):
                 ],
                 ignore_index=True,
             )
+            self.n_proteins_in_split = len(self.selected_proteins)
+            self.n_pairs_in_split = len(self.selected_pairs)
         elif mode == "inference":
-            self.n_samples_in_split = self.n_pairs_total
-        self.n_proteins_in_split = len(self.selected_proteins)
-        self.n_pairs_in_split = len(self.selected_pairs)
+            self.infer_data = self.read_inference_data()
+            self.selected_pairs = self.infer_data[
+                ["protein_id1", "protein_id2"]
+            ].assign(label=-1)
+            self.n_proteins_total = pd.concat(
+                [
+                    self.selected_pairs[["protein_id1"]].rename(
+                        columns={"protein_id1": "protein_id"}
+                    ),
+                    self.selected_pairs[["protein_id2"]].rename(
+                        columns={"protein_id2": "protein_id"}
+                    ),
+                ]
+            )["protein_id"].nunique()
+            self.n_pairs_total = len(self.selected_pairs)
 
     def __getitem__(self, index: int) -> tuple[str, str, str, str, int]:
         """Get one sample."""
@@ -141,7 +159,10 @@ class ProteinInteractionDataset(Dataset):
 
     def __len__(self) -> int:
         """Get length of dataset."""
-        return self.n_pairs_in_split
+        if self.mode == "inference":
+            return self.n_pairs_total
+        else:
+            return self.n_pairs_in_split
 
     def combine_positive_negative_ids(self) -> pd.DataFrame:
         """Combine positive and negative protein IDs into a single dataframe."""
@@ -198,6 +219,10 @@ class ProteinInteractionDataset(Dataset):
         neg_data: pandas dataframe
             A dataframe stores the negative data.
         """
+        if self.path_to_neg_data is None:
+            raise ValueError(
+                "path_to_neg_data must be provided when mode is not 'inference'."
+            )
         return pd.read_csv(self.path_to_neg_data)
 
     def read_positive_data(self) -> pd.DataFrame:
@@ -209,7 +234,21 @@ class ProteinInteractionDataset(Dataset):
             A dataframe stores the positive data.
         """
         df = pd.read_csv(self.path_to_pos_data)
-        return df[df["combined_score"] >= self.min_confidence]
+        return df[df["combined_score"] >= self.min_confidence_pos]
+
+    def read_inference_data(self) -> pd.DataFrame:
+        """Read and store inference data in a pandas dataframe.
+
+        Returns
+        -------
+        inference_data: pandas dataframe
+            A dataframe stores the inference data.
+        """
+        df = pd.read_csv(self.path_to_pos_data)
+        return df[
+            (df["combined_score"] >= self.min_confidence_infer)
+            & (df["combined_score"] <= self.max_confidence_infer)
+        ]
 
     def assign_pairs_to_split(
         self, pairs_df: pd.DataFrame, selected_ids: np.ndarray
@@ -261,13 +300,20 @@ class ProteinInteractionDataset(Dataset):
 
     def __repr__(self) -> str:
         """Return information about dataset as its string representation."""
-        return (
-            f"{self.__class__.__name__} dataset ({self.mode}) with:\n"
-            f"n_pairs_in_fold={self.n_pairs_in_split}/{self.n_pairs_total},\n"
-            f"n_proteins_in_fold={self.n_proteins_in_split}/{self.n_proteins_total},\n"
-            f"size of splits by protein: train={len(self.tr_proteins)}, validation={len(self.val_proteins)}, "
-            f"test={len(self.test_proteins)}"
-        )
+        if self.mode == "inference":
+            return (
+                f"{self.__class__.__name__} dataset ({self.mode}) with:\n"
+                f"n_pairs={self.n_pairs_total},\n"
+                f"n_proteins={self.n_proteins_total}"
+            )
+        else:
+            return (
+                f"{self.__class__.__name__} dataset ({self.mode}) with:\n"
+                f"n_pairs_in_fold={self.n_pairs_in_split}/{self.n_pairs_total},\n"
+                f"n_proteins_in_fold={self.n_proteins_in_split}/{self.n_proteins_total},\n"
+                f"size of splits by protein: train={len(self.tr_proteins)}, validation={len(self.val_proteins)}, "
+                f"test={len(self.test_proteins)}"
+            )
 
 
 if __name__ == "__main__":
@@ -282,12 +328,12 @@ if __name__ == "__main__":
         device="cuda:0",
     )
     print(dataset)
-    print(dataset.selected_proteins)
-    print(dataset.selected_neg_pairs.head())
-    print(dataset.selected_pos_pairs.head())
+    # print(dataset.selected_proteins)
+    # print(dataset.selected_neg_pairs.head())
+    # print(dataset.selected_pos_pairs.head())
 
-    # dataloader = DataLoader(dataset, batch_size=10)
-    # acc_id, sequence, label = next(iter(dataloader))
+    dataloader = DataLoader(dataset, batch_size=10)
+    id1, id2, seq1, seq2, label = next(iter(dataloader))
     # print(acc_id)
     # print(sequence)
     # print(label)
