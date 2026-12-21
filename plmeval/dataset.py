@@ -132,14 +132,12 @@ class ProteinInteractionDataset(Dataset):
 
     def __getitem__(self, index: int) -> tuple[str, str, str, str, int]:
         """Get one sample."""
-        pair = self.selected_pairs.iloc[index]
-        return (
-            str(pair["protein_id1"]),
-            str(pair["protein_id2"]),
-            str(self.sequence_map_df.at[pair["protein_id1"], "sequence"]),
-            str(self.sequence_map_df.at[pair["protein_id2"], "sequence"]),
-            int(pair["label"]),
-        )
+        protein_id1 = str(self.selected_pairs["protein_id1"].iat[index])
+        protein_id2 = str(self.selected_pairs["protein_id2"].iat[index])
+        sequence1 = str(self.sequence_map_df.at[protein_id1, "sequence"])
+        sequence2 = str(self.sequence_map_df.at[protein_id2, "sequence"])
+        label = int(self.selected_pairs["label"].iat[index])
+        return protein_id1, protein_id2, sequence1, sequence2, label
 
     def __len__(self) -> int:
         """Get length of dataset."""
