@@ -40,10 +40,10 @@ def batch_collate_tokenize(
     )
     return (
         inputs1["input_ids"],
-        inputs1["attention_mask"],
         inputs2["input_ids"],
+        inputs1["attention_mask"],
         inputs2["attention_mask"],
-        torch.tensor(labels, dtype=torch.float32),
+        torch.tensor(labels, dtype=torch.float32).unsqueeze(-1),
         list(ids1),
         list(ids2),
     )
