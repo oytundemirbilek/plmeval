@@ -106,7 +106,9 @@ class ProteinInteractionDataset(Dataset):
             self.n_pairs_total = self.get_number_of_protein_pairs()
             self.n_proteins_total = self.get_number_of_proteins()
             self.tr_proteins, self.val_proteins, self.test_proteins = (
-                self.get_fold_indices()
+                self.get_fold_indices(
+                    val_fraction=val_fraction, test_fraction=test_fraction
+                )
             )
             if mode == "train":
                 self.selected_proteins = self.tr_proteins
@@ -340,27 +342,27 @@ class BalancedPairBatchSampler:
         n_per_class: int = 4,
         random_seed: int = 0,
     ):
-        self.negative_indices = dataset.selected_pairs.index[
+        negative_indices = dataset.selected_pairs.index[
             dataset.selected_pairs["label"] == 0
         ].to_numpy()
-        positive_indices = dataset.selected_pairs.index[
+        self.positive_indices = dataset.selected_pairs.index[
             dataset.selected_pairs["label"] == 1
         ].to_numpy()
-        n_batches = len(positive_indices) // n_per_class
+        n_batches = len(negative_indices) // n_per_class
 
-        self.positive_batches = positive_indices[: n_batches * n_per_class].reshape(
+        self.negative_batches = negative_indices[: n_batches * n_per_class].reshape(
             n_batches, n_per_class
         )
         self.n_per_class = n_per_class
         self.rng = np.random.default_rng(random_seed)
 
     def __len__(self) -> int:
-        return len(self.positive_batches)
+        return len(self.negative_batches)
 
     def __iter__(self) -> Iterator[list[int]]:
-        for positives in self.positive_batches:
-            negatives = self.rng.choice(
-                self.negative_indices, self.n_per_class, replace=False
+        for negatives in self.negative_batches:
+            positives = self.rng.choice(
+                self.positive_indices, self.n_per_class, replace=False
             )
             yield positives.tolist() + negatives.tolist()
 
