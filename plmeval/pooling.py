@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch.nn.functional as F
 from torch import Tensor
 from torch.nn import Conv1d, Linear, Module, ReLU
+from transformers.models.esm.configuration_esm import EsmConfig
 
 
 @dataclass
@@ -43,7 +44,7 @@ class MaskedConv1d(Conv1d):
 
 
 class Attention1dPooling(Module):
-    def __init__(self, config: PetaHeadConfig) -> None:
+    def __init__(self, config: EsmConfig) -> None:
         super().__init__()
         self.layer = MaskedConv1d(config.hidden_size, 1, 1)
 
@@ -67,11 +68,12 @@ class Attention1dPooling(Module):
 
 
 class Attention1dPoolingProjection(Module):
-    def __init__(self, config: PetaHeadConfig) -> None:
+    def __init__(self, config: EsmConfig) -> None:
         super().__init__()
         self.linear = Linear(config.hidden_size, config.hidden_size)
         self.relu = ReLU()
-        self.final = Linear(config.hidden_size, config.num_labels)
+        if config.num_labels is not None:
+            self.final = Linear(config.hidden_size, config.num_labels)
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.relu(self.linear(x))

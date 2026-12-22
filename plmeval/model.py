@@ -3,7 +3,7 @@
 from typing import Any
 
 from torch import LongTensor, Tensor
-from torch.nn import BCEWithLogitsLoss, Module
+from torch.nn import BCEWithLogitsLoss
 from transformers.modeling_outputs import SequenceClassifierOutput
 from transformers.models.esm.configuration_esm import EsmConfig
 from transformers.models.esm.modeling_esm import (
@@ -13,11 +13,7 @@ from transformers.models.esm.modeling_esm import (
 )
 from transformers.utils.generic import can_return_tuple
 
-from plmeval.pooling import (
-    Attention1dPooling,
-    Attention1dPoolingProjection,
-    PetaHeadConfig,
-)
+from plmeval.pooling import Attention1dPooling, Attention1dPoolingProjection
 
 # BaseModelOutputWithCrossAttentions,
 # BaseModelOutputWithPoolingAndCrossAttentions,
@@ -57,25 +53,25 @@ from plmeval.pooling import (
 class ProteinPairClassifier(EsmPreTrainedModel):
     """Protein pair classifier model based on ESM2."""
 
-    def __init__(self, esmconfig: EsmConfig, petaconfig: PetaHeadConfig) -> None:
-        super().__init__(esmconfig)
-        self.num_labels = esmconfig.num_labels
-        self.config = esmconfig
+    def __init__(self, config: EsmConfig) -> None:
+        super().__init__(config)
+        self.num_labels = config.num_labels
+        self.config = config
 
-        self.esm = EsmModel(esmconfig, add_pooling_layer=False)
-        self.classifier = EsmClassificationHead(esmconfig)
-        # self.classifier = Attention1dPoolingProjection(petaconfig)
-        self.pooling = Attention1dPooling(petaconfig)
+        self.esm = EsmModel(config, add_pooling_layer=False)
+        self.classifier = EsmClassificationHead(config)
+        # self.classifier = Attention1dPoolingProjection(config)
+        self.pooling = Attention1dPooling(config)
 
         self.post_init()
 
     @can_return_tuple
     def forward(
         self,
-        input_ids1: LongTensor | None = None,
-        input_ids2: LongTensor | None = None,
-        attention_mask1: Tensor | None = None,
-        attention_mask2: Tensor | None = None,
+        input_ids1: LongTensor,
+        input_ids2: LongTensor,
+        attention_mask1: Tensor,
+        attention_mask2: Tensor,
         position_ids1: LongTensor | None = None,
         position_ids2: LongTensor | None = None,
         inputs_embeds1: Tensor | None = None,
@@ -98,11 +94,15 @@ class ProteinPairClassifier(EsmPreTrainedModel):
             **kwargs,
         )
         # CLS token representation is at index 0
-        sequence_output = outputs1[0] + outputs2[0]
+        # sequence_output = outputs1[0] + outputs2[0]
         # Attention pooling
-        pooled1, residue_weights1 = self.pooling(outputs1[0], attention_mask1)
-        pooled2, residue_weights2 = self.pooling(outputs2[0], attention_mask2)
-        sequence_output = pooled1 + pooled2
+        pooled1, residue_weights1 = self.pooling(
+            outputs1[0], attention_mask1.unsqueeze(-1)
+        )
+        pooled2, residue_weights2 = self.pooling(
+            outputs2[0], attention_mask2.unsqueeze(-1)
+        )
+        sequence_output = (pooled1 + pooled2).unsqueeze(1)
 
         logits = self.classifier(sequence_output)
         if labels is None:
@@ -121,3 +121,25 @@ class ProteinPairClassifier(EsmPreTrainedModel):
                 hidden_states=outputs1.hidden_states,
                 attentions=outputs1.attentions,
             )
+
+
+if __name__ == "__main__":
+    from transformers import EsmTokenizer
+
+    tokenizer = EsmTokenizer.from_pretrained("facebook/esm2_t30_150M_UR50D")
+    model = ProteinPairClassifier.from_pretrained(
+        "facebook/esm2_t30_150M_UR50D", num_labels=2
+    )
+
+    seq1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
+    seq2 = "GILFVRDGVVRVYQG"
+    inputs1 = tokenizer(seq1, return_tensors="pt")
+    inputs2 = tokenizer(seq2, return_tensors="pt")
+
+    outputs = model(
+        input_ids1=inputs1["input_ids"],
+        input_ids2=inputs2["input_ids"],
+        attention_mask1=inputs1["attention_mask"],
+        attention_mask2=inputs2["attention_mask"],
+    )
+    print(outputs)
