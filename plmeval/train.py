@@ -53,6 +53,7 @@ class BaseTrainer:
         # Training related:
         n_epochs: int,
         learning_rate: float,
+        head_learning_rate: float | None = None,
         head_only_epochs: int = 1,
         interaction_type: Literal["physical", "regulatory"] = "physical",
         min_confidence_pos: int = 700,
@@ -82,6 +83,9 @@ class BaseTrainer:
         self.test_fraction = test_fraction
         self.n_epochs = n_epochs
         self.head_only_epochs = head_only_epochs
+        self.head_learning_rate = (
+            head_learning_rate if head_learning_rate is not None else learning_rate
+        )
         self.token_length = token_length
         self.n_per_class_in_batch = n_per_class_in_batch
         self.learning_rate = learning_rate
@@ -204,9 +208,22 @@ class BaseTrainer:
             )
         model.to(self.device)  # type: ignore[arg-type]
         model.train()
-        optimizer = AdamW(
-            model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
+        backbone_parameters = list(model.esm.parameters())
+        head_parameters = list(model.classifier.parameters())
+        head_parameters.extend(list(model.pooling.parameters()))
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": backbone_parameters, "lr": self.learning_rate},
+                {"params": head_parameters, "lr": self.head_learning_rate},
+            ],
+            weight_decay=self.weight_decay,
         )
+        if len(backbone_parameters) + len(head_parameters) != len(
+            list(model.parameters())
+        ):
+            raise ValueError(
+                "Mismatch in the number of parameters between backbone and head."
+            )
         early_stopping = EarlyStopping(self.patience)
 
         tr_dataloader = DataLoader(
@@ -299,7 +316,7 @@ class BaseTrainer:
                 if early_stopping.check_patience():
                     break
 
-                if val_score < best_val_score:
+                if val_score > best_val_score:
                     print(
                         f"Validation loss improved from {best_val_score:.4f} to {val_score:.4f}. Saving model..."
                     )
@@ -322,14 +339,16 @@ if __name__ == "__main__":
     # may use another model with smaller number of parameters (e.g., facebook/esm2_t6_8M_UR50D) to reduce memory usage.
     trainer = BaseTrainer(
         dataset="string-negatome",
-        min_confidence_pos=950,
+        min_confidence_pos=900,
         interaction_type="physical",
+        head_only_epochs=3,
+        head_learning_rate=1e-3,
         n_epochs=10,
         learning_rate=5e-5,
         n_per_class_in_batch=5,
         token_length=1024,
         pretrained_model="facebook/esm2_t30_150M_UR50D",
-        model_name="esm2_t30_150M_UR50D_stringnegatome_phys_conf950_linearprobing_largercontext",
+        model_name="esm2_t30_150M_UR50D_stringnegatome_phys_conf900_linearprobing_largercontext_headonly3_headlr1e3",
         validation_period=1,
         device="cuda:1" if torch.cuda.is_available() else "cpu",
     )
