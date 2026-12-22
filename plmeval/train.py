@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 from functools import partial
+from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score  # type: ignore[import-untyped]
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score  # type: ignore[import-untyped]
 from torch import Tensor
 from torch.nn import Module
 from torch.optim import AdamW
@@ -37,7 +39,7 @@ FILE_PATH = os.path.dirname(__file__)
 
 DATASETS = {
     "string-negatome": ProteinInteractionDataset,
-    "bernett_gold_ppi": ProteinInteractionDataset,
+    "bernett-gold": ProteinInteractionDataset,
 }
 
 
@@ -48,10 +50,14 @@ class BaseTrainer:
         self,
         # Data related:
         dataset: str,
-        min_confidence_pos: int = 700,
         # Training related:
         n_epochs: int,
         learning_rate: float,
+        head_only_epochs: int = 1,
+        interaction_type: Literal["physical", "regulatory"] = "physical",
+        min_confidence_pos: int = 700,
+        val_fraction: float = 0.1,
+        test_fraction: float = 0.4,
         weight_decay: float = 0.001,
         n_per_class_in_batch: int = 4,
         validation_period: int = 5,
@@ -70,8 +76,12 @@ class BaseTrainer:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.random_seed = random_seed
         self.dataset = dataset
+        self.interaction_type = interaction_type
         self.min_confidence_pos = min_confidence_pos
+        self.val_fraction = val_fraction
+        self.test_fraction = test_fraction
         self.n_epochs = n_epochs
+        self.head_only_epochs = head_only_epochs
         self.token_length = token_length
         self.n_per_class_in_batch = n_per_class_in_batch
         self.learning_rate = learning_rate
@@ -103,6 +113,7 @@ class BaseTrainer:
         val_losses: list = []
         preds_list: list = []
         labels_list: list = []
+        logits_list: list = []
         for batch in tqdm(val_dataloader):
             (
                 input_ids1,
@@ -127,62 +138,74 @@ class BaseTrainer:
             val_loss = outputs.loss
             val_losses.append(val_loss.detach())
 
+            labels = labels.squeeze(-1).long()
             # Get predictions
-            preds = torch.argmax(outputs.logits, dim=1)
+            preds = (outputs.logits.squeeze(-1) > 0).long()
             preds_list.extend(preds.cpu().detach().tolist())
             labels_list.extend(labels.cpu().detach().tolist())
+            logits_list.extend(outputs.logits.squeeze(-1).cpu().detach().tolist())
 
         all_preds = np.array(preds_list)
         all_labels = np.array(labels_list)
+        all_logits = np.array(logits_list)
         val_accuracy = accuracy_score(all_labels, all_preds)
         val_f1_w = f1_score(all_labels, all_preds, average="weighted")
         val_f1_mac = f1_score(all_labels, all_preds, average="macro")
         val_f1_mic = f1_score(all_labels, all_preds, average="micro")
+        roc_auc = roc_auc_score(all_labels, all_logits)
+        conf_matrix = confusion_matrix(all_labels, all_preds)
         print(
             f"Validation Accuracy: {val_accuracy:.4f}, F1 Score (weighted): {val_f1_w:.4f}, "
-            + f"F1 Score (macro): {val_f1_mac:.4f}, Validation Loss: {torch.stack(val_losses).mean().item():.4f}"
-            + f"F1 Score (micro): {val_f1_mic:.4f}"
+            + f"F1 Score (macro): {val_f1_mac:.4f}, Validation Loss: {torch.stack(val_losses).mean().item():.4f} "
+            + f"F1 Score (micro): {val_f1_mic:.4f}, ROC AUC: {roc_auc:.4f}, Confusion Matrix: \n{conf_matrix}"
         )
 
         model.train()
         return torch.stack(val_losses).mean().item()
 
-    def train(self, current_fold: int = 0) -> Module:
+    def train(self, checkpoint_path: str | None = None) -> Module:
         """Train model."""
         tr_dataset = DATASETS[self.dataset](
-            path_to_pos_data="./datasets/string_ppi_human_physical.csv",
+            path_to_pos_data=f"./datasets/string_ppi_human_{self.interaction_type}.csv",
             path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="train",
             min_confidence_pos=self.min_confidence_pos,
-            val_fraction=0.1,
-            test_fraction=0.4,
+            val_fraction=self.val_fraction,
+            test_fraction=self.test_fraction,
             device=self.device,
             random_seed=self.random_seed,
         )
         val_dataset = DATASETS[self.dataset](
-            path_to_pos_data="./datasets/string_ppi_human_physical.csv",
+            path_to_pos_data=f"./datasets/string_ppi_human_{self.interaction_type}.csv",
             path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="validation",
             min_confidence_pos=self.min_confidence_pos,
-            val_fraction=0.1,
-            test_fraction=0.4,
+            val_fraction=self.val_fraction,
+            test_fraction=self.test_fraction,
             device=self.device,
             random_seed=self.random_seed,
         )
         tr_batch_sampler = BalancedPairBatchSampler(
             tr_dataset, n_per_class=self.n_per_class_in_batch
         )
-        val_batch_sampler = BalancedPairBatchSampler(
-            val_dataset, n_per_class=self.n_per_class_in_batch
-        )
 
         # Load pre-trained ESM2 model and tokenizer
-        tokenizer = EsmTokenizer.from_pretrained(self.pretrained_model)
-        model = EsmForPPIPrediction.from_pretrained(self.pretrained_model, num_labels=1)
+        if checkpoint_path is not None:
+            tokenizer = EsmTokenizer.from_pretrained(
+                Path(f"{checkpoint_path}/tokenizer")
+            )
+            model = EsmForPPIPrediction.from_pretrained(
+                Path(f"{checkpoint_path}/model"), num_labels=1
+            )
+        else:
+            tokenizer = EsmTokenizer.from_pretrained(self.pretrained_model)
+            model = EsmForPPIPrediction.from_pretrained(
+                self.pretrained_model, num_labels=1
+            )
         model.to(self.device)  # type: ignore[arg-type]
-        trainable_parameters = [p for p in model.parameters() if p.requires_grad]
+        model.train()
         optimizer = AdamW(
-            trainable_parameters, lr=self.learning_rate, weight_decay=self.weight_decay
+            model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
         )
         early_stopping = EarlyStopping(self.patience)
 
@@ -200,7 +223,8 @@ class BaseTrainer:
         )
         val_dataloader = DataLoader(
             val_dataset,
-            batch_sampler=val_batch_sampler,
+            batch_size=self.n_per_class_in_batch * 2,
+            shuffle=False,
             collate_fn=partial(
                 batch_collate_tokenize,
                 tokenizer=tokenizer,
@@ -210,11 +234,26 @@ class BaseTrainer:
             pin_memory=True,
             persistent_workers=True,
         )
+        print(len(tr_dataset), len(tr_batch_sampler))
+        print(len(val_dataset))
+        print(val_dataset.selected_pairs["label"].value_counts())
 
         best_loss = 99999999999999999999999.0
         for epoch in range(self.n_epochs):
             tr_losses = []
             val_losses = []
+            if checkpoint_path is not None and epoch == 0:
+                val_loss = self.validate(model, val_dataloader)
+                best_loss = val_loss
+                self.val_loss_per_epoch.append(val_loss)
+                # If checkpoint is provided, we assume the model is already trained
+                # and we don't need to train the head only.
+                self.head_only_epochs = 0
+
+            head_only = epoch < self.head_only_epochs
+            model.esm.requires_grad_(not head_only)
+            model.esm.train(not head_only)
+
             for batch in tqdm(tr_dataloader):
                 (
                     input_ids1,
@@ -264,13 +303,9 @@ class BaseTrainer:
                     print(
                         f"Validation loss improved from {best_loss:.4f} to {val_loss:.4f}. Saving model..."
                     )
-                    model.save_pretrained(
-                        os.path.join(self.model_save_path, f"fold{current_fold}_model")
-                    )
+                    model.save_pretrained(os.path.join(self.model_save_path, "model"))
                     tokenizer.save_pretrained(
-                        os.path.join(
-                            self.model_save_path, f"fold{current_fold}_tokenizer"
-                        )
+                        os.path.join(self.model_save_path, "tokenizer")
                     )
                     best_loss = val_loss
 
@@ -287,14 +322,15 @@ if __name__ == "__main__":
     # may use another model with smaller number of parameters (e.g., facebook/esm2_t6_8M_UR50D) to reduce memory usage.
     trainer = BaseTrainer(
         dataset="string-negatome",
-        min_confidence_pos=950,
-        n_epochs=5,
+        min_confidence_pos=900,
+        interaction_type="physical",
+        n_epochs=10,
         learning_rate=5e-5,
-        n_per_class_in_batch=12,
-        token_length=512,
+        n_per_class_in_batch=3,
+        token_length=1024,
         pretrained_model="facebook/esm2_t30_150M_UR50D",
-        model_name="esm2_t30_150M_UR50D_stringnegatome_confidence950_fulltune",
+        model_name="esm2_t30_150M_UR50D_stringnegatome_phys_conf900_linearprobing_largercontext",
         validation_period=1,
         device="cuda:1" if torch.cuda.is_available() else "cpu",
     )
-    trainer.train()
+    trainer.train(checkpoint_path=None)
