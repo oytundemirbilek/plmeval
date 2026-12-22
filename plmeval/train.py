@@ -100,7 +100,7 @@ class BaseTrainer:
         with open(self.model_params_save_path, "w", encoding="utf-8") as f:
             json.dump(self.__dict__, f, indent=4)
 
-        self.val_loss_per_epoch: list[float] = []
+        self.val_score_per_epoch: list[float] = []
 
     def __repr__(self) -> str:
         """Return string representation of the Trainer as training parameters."""
@@ -161,7 +161,7 @@ class BaseTrainer:
         )
 
         model.train()
-        return torch.stack(val_losses).mean().item()
+        return float(roc_auc)
 
     def train(self, checkpoint_path: str | None = None) -> Module:
         """Train model."""
@@ -238,14 +238,14 @@ class BaseTrainer:
         print(len(val_dataset))
         print(val_dataset.selected_pairs["label"].value_counts())
 
-        best_loss = 99999999999999999999999.0
+        best_val_score = 0.0
         for epoch in range(self.n_epochs):
             tr_losses = []
-            val_losses = []
+            val_scores = []
             if checkpoint_path is not None and epoch == 0:
-                val_loss = self.validate(model, val_dataloader)
-                best_loss = val_loss
-                self.val_loss_per_epoch.append(val_loss)
+                val_score = self.validate(model, val_dataloader)
+                best_val_score = val_score
+                self.val_score_per_epoch.append(val_score)
                 # If checkpoint is provided, we assume the model is already trained
                 # and we don't need to train the head only.
                 self.head_only_epochs = 0
@@ -291,23 +291,23 @@ class BaseTrainer:
             )
 
             if (epoch + 1) % self.validation_period == 0:
-                val_loss = self.validate(model, val_dataloader)
+                val_score = self.validate(model, val_dataloader)
 
-                self.val_loss_per_epoch.append(val_loss)
-                val_losses.append(val_loss)
-                early_stopping.step(val_loss)
+                self.val_score_per_epoch.append(val_score)
+                val_scores.append(val_score)
+                early_stopping.step(val_score)
                 if early_stopping.check_patience():
                     break
 
-                if val_loss < best_loss:
+                if val_score < best_val_score:
                     print(
-                        f"Validation loss improved from {best_loss:.4f} to {val_loss:.4f}. Saving model..."
+                        f"Validation loss improved from {best_val_score:.4f} to {val_score:.4f}. Saving model..."
                     )
                     model.save_pretrained(os.path.join(self.model_save_path, "model"))
                     tokenizer.save_pretrained(
                         os.path.join(self.model_save_path, "tokenizer")
                     )
-                    best_loss = val_loss
+                    best_val_score = val_score
 
         return model
 
@@ -322,14 +322,14 @@ if __name__ == "__main__":
     # may use another model with smaller number of parameters (e.g., facebook/esm2_t6_8M_UR50D) to reduce memory usage.
     trainer = BaseTrainer(
         dataset="string-negatome",
-        min_confidence_pos=900,
+        min_confidence_pos=950,
         interaction_type="physical",
         n_epochs=10,
         learning_rate=5e-5,
-        n_per_class_in_batch=3,
+        n_per_class_in_batch=5,
         token_length=1024,
         pretrained_model="facebook/esm2_t30_150M_UR50D",
-        model_name="esm2_t30_150M_UR50D_stringnegatome_phys_conf900_linearprobing_largercontext",
+        model_name="esm2_t30_150M_UR50D_stringnegatome_phys_conf950_linearprobing_largercontext",
         validation_period=1,
         device="cuda:1" if torch.cuda.is_available() else "cpu",
     )
