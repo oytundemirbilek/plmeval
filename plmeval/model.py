@@ -50,7 +50,7 @@ from plmeval.pooling import Attention1dPooling, Attention1dPoolingProjection
 #         return self.projection(pair_repr)
 
 
-class ProteinPairClassifier(EsmPreTrainedModel):
+class EsmForPPIPrediction(EsmPreTrainedModel):
     """Protein pair classifier model based on ESM2."""
 
     def __init__(self, config: EsmConfig) -> None:
@@ -127,19 +127,35 @@ if __name__ == "__main__":
     from transformers import EsmTokenizer
 
     tokenizer = EsmTokenizer.from_pretrained("facebook/esm2_t30_150M_UR50D")
-    model = ProteinPairClassifier.from_pretrained(
+    model = EsmForPPIPrediction.from_pretrained(
         "facebook/esm2_t30_150M_UR50D", num_labels=2
     )
 
     seq1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
     seq2 = "GILFVRDGVVRVYQG"
-    inputs1 = tokenizer(seq1, return_tensors="pt")
-    inputs2 = tokenizer(seq2, return_tensors="pt")
+    seq3 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQGILFVRDGVVRVYQG"
+    seq4 = "MRSLLILVLCFLPLAALG"
+    inputs1 = tokenizer([seq1, seq2], return_tensors="pt", padding=True)
+    inputs2 = tokenizer([seq3, seq4], return_tensors="pt", padding=True)
+
+    inputs_single1 = tokenizer([seq2], return_tensors="pt")
+    inputs_single2 = tokenizer([seq4], return_tensors="pt")
 
     outputs = model(
         input_ids1=inputs1["input_ids"],
         input_ids2=inputs2["input_ids"],
         attention_mask1=inputs1["attention_mask"],
         attention_mask2=inputs2["attention_mask"],
+        labels=Tensor([[1.0, 0.0], [0.0, 1.0]]),
+    )
+    outputs_single = model(
+        input_ids1=inputs_single1["input_ids"],
+        input_ids2=inputs_single2["input_ids"],
+        attention_mask1=inputs_single1["attention_mask"],
+        attention_mask2=inputs_single2["attention_mask"],
     )
     print(outputs)
+    print(outputs_single)
+
+    max_difference = (outputs_single.logits[0] - outputs.logits[1]).abs().max().item()
+    print(f"Max difference between single and batch tokenization: {max_difference:.2e}")

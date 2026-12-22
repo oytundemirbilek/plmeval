@@ -8,15 +8,20 @@ from functools import partial
 
 import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score
+from sklearn.metrics import accuracy_score, f1_score  # type: ignore[import-untyped]
 from torch import Tensor
 from torch.nn import Module
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import EsmForSequenceClassification, EsmTokenizer
+from transformers import EsmTokenizer
 
-from plmeval.dataset import DeepLocDataset, batch_collate_tokenize
+from plmeval.dataset import (
+    BalancedPairBatchSampler,
+    ProteinInteractionDataset,
+    batch_collate_tokenize,
+)
+from plmeval.model import EsmForPPIPrediction
 from plmeval.utils import EarlyStopping
 
 # We used 35813 (part of the Fibonacci Sequence) as the seed when we conducted experiments
@@ -33,13 +38,16 @@ if torch.cuda.is_available():
 
 FILE_PATH = os.path.dirname(__file__)
 
-DATASETS = {"deeploc": DeepLocDataset}
+DATASETS = {
+    "string-negatome": ProteinInteractionDataset,
+    "bernett_gold_ppi": ProteinInteractionDataset,
+}
 
 
 class BaseTrainer:
     """Wrapper around training function to save all the training parameters."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         # Data related:
         dataset: str,
@@ -47,7 +55,7 @@ class BaseTrainer:
         n_epochs: int,
         learning_rate: float,
         weight_decay: float = 0.001,
-        batch_size: int = 1,
+        n_per_class_in_batch: int = 4,
         validation_period: int = 5,
         patience: int | None = None,
         # Model related:
@@ -66,7 +74,7 @@ class BaseTrainer:
         self.dataset = dataset
         self.n_epochs = n_epochs
         self.token_length = token_length
-        self.batch_size = batch_size
+        self.n_per_class_in_batch = n_per_class_in_batch
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
         self.patience = patience
@@ -130,29 +138,33 @@ class BaseTrainer:
     def train(self, current_fold: int = 0) -> Module:
         """Train model."""
         tr_dataset = DATASETS[self.dataset](
-            path_to_data="./datasets/deeploc_dataset_uniref50_check.csv",
+            path_to_pos_data="./datasets/string_ppi_human_physical.csv",
+            path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="train",
-            test_fold=current_fold + 1,
-            current_fold=current_fold,
-            random_seed=self.random_seed,
+            val_fraction=0.1,
+            test_fraction=0.4,
             device=self.device,
-            in_memory=True,  # Load all data into memory for faster training
+            random_seed=self.random_seed,
         )
         val_dataset = DATASETS[self.dataset](
-            path_to_data="./datasets/deeploc_dataset_uniref50_check.csv",
+            path_to_pos_data="./datasets/string_ppi_human_physical.csv",
+            path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="validation",
-            test_fold=current_fold + 1,
-            current_fold=current_fold,
-            random_seed=self.random_seed,
+            val_fraction=0.1,
+            test_fraction=0.4,
             device=self.device,
-            in_memory=True,  # Load all data into memory for faster training
+            random_seed=self.random_seed,
+        )
+        tr_batch_sampler = BalancedPairBatchSampler(
+            tr_dataset, n_per_class=self.n_per_class_in_batch
+        )
+        val_batch_sampler = BalancedPairBatchSampler(
+            val_dataset, n_per_class=self.n_per_class_in_batch
         )
 
         # Load pre-trained ESM2 model and tokenizer
         tokenizer = EsmTokenizer.from_pretrained(self.pretrained_model)
-        model = EsmForSequenceClassification.from_pretrained(
-            self.pretrained_model, num_labels=2
-        )
+        model = EsmForPPIPrediction.from_pretrained(self.pretrained_model, num_labels=2)
         model.to(self.device)  # type: ignore[arg-type]
         optimizer = AdamW(
             model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
@@ -161,8 +173,7 @@ class BaseTrainer:
 
         tr_dataloader = DataLoader(
             tr_dataset,
-            batch_size=self.batch_size,
-            shuffle=True,
+            batch_sampler=tr_batch_sampler,
             collate_fn=partial(
                 batch_collate_tokenize,
                 tokenizer=tokenizer,
@@ -171,8 +182,7 @@ class BaseTrainer:
         )
         val_dataloader = DataLoader(
             val_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
+            batch_sampler=val_batch_sampler,
             collate_fn=partial(
                 batch_collate_tokenize,
                 tokenizer=tokenizer,
@@ -242,10 +252,10 @@ if __name__ == "__main__":
     # to 1024 or 2048. However, in order to fit this length into memory, you may consider to reduce batch_size. Or you
     # may use another model with smaller number of parameters (e.g., facebook/esm2_t6_8M_UR50D) to reduce memory usage.
     trainer = BaseTrainer(
-        dataset="deeploc",
+        dataset="string-negatome",
         n_epochs=5,
         learning_rate=5e-5,
-        batch_size=32,
+        n_per_class_in_batch=16,
         token_length=512,
         pretrained_model="facebook/esm2_t30_150M_UR50D",
         model_name="esm2_t30_150M_UR50D",
