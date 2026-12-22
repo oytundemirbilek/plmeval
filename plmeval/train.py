@@ -25,9 +25,6 @@ from plmeval.model import EsmForPPIPrediction
 from plmeval.utils import EarlyStopping
 
 # We used 35813 (part of the Fibonacci Sequence) as the seed when we conducted experiments
-np.random.seed(35813)
-torch.manual_seed(35813)
-
 # These two options should be seed to ensure reproducible (If you are using cudnn backend)
 # https://pytorch.org/docs/stable/notes/randomness.html
 if torch.cuda.is_available():
@@ -51,6 +48,7 @@ class BaseTrainer:
         self,
         # Data related:
         dataset: str,
+        min_confidence_pos: int = 700,
         # Training related:
         n_epochs: int,
         learning_rate: float,
@@ -72,6 +70,7 @@ class BaseTrainer:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.random_seed = random_seed
         self.dataset = dataset
+        self.min_confidence_pos = min_confidence_pos
         self.n_epochs = n_epochs
         self.token_length = token_length
         self.n_per_class_in_batch = n_per_class_in_batch
@@ -105,12 +104,25 @@ class BaseTrainer:
         preds_list: list = []
         labels_list: list = []
         for batch in tqdm(val_dataloader):
-            input_ids, attention_mask, labels, _ = [
-                b.to(self.device) if isinstance(b, Tensor) else b for b in batch
+            (
+                input_ids1,
+                input_ids2,
+                attention_mask1,
+                attention_mask2,
+                labels,
+                _,
+                _,
+            ) = [
+                b.to(self.device, non_blocking=True) if isinstance(b, Tensor) else b
+                for b in batch
             ]
 
             outputs = model(
-                input_ids=input_ids, attention_mask=attention_mask, labels=labels
+                input_ids1=input_ids1,
+                input_ids2=input_ids2,
+                attention_mask1=attention_mask1,
+                attention_mask2=attention_mask2,
+                labels=labels,
             )
             val_loss = outputs.loss
             val_losses.append(val_loss.detach())
@@ -141,6 +153,7 @@ class BaseTrainer:
             path_to_pos_data="./datasets/string_ppi_human_physical.csv",
             path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="train",
+            min_confidence_pos=self.min_confidence_pos,
             val_fraction=0.1,
             test_fraction=0.4,
             device=self.device,
@@ -150,6 +163,7 @@ class BaseTrainer:
             path_to_pos_data="./datasets/string_ppi_human_physical.csv",
             path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
             mode="validation",
+            min_confidence_pos=self.min_confidence_pos,
             val_fraction=0.1,
             test_fraction=0.4,
             device=self.device,
@@ -164,10 +178,11 @@ class BaseTrainer:
 
         # Load pre-trained ESM2 model and tokenizer
         tokenizer = EsmTokenizer.from_pretrained(self.pretrained_model)
-        model = EsmForPPIPrediction.from_pretrained(self.pretrained_model, num_labels=2)
+        model = EsmForPPIPrediction.from_pretrained(self.pretrained_model, num_labels=1)
         model.to(self.device)  # type: ignore[arg-type]
+        trainable_parameters = [p for p in model.parameters() if p.requires_grad]
         optimizer = AdamW(
-            model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
+            trainable_parameters, lr=self.learning_rate, weight_decay=self.weight_decay
         )
         early_stopping = EarlyStopping(self.patience)
 
@@ -179,6 +194,9 @@ class BaseTrainer:
                 tokenizer=tokenizer,
                 max_length=self.token_length,
             ),
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
         )
         val_dataloader = DataLoader(
             val_dataset,
@@ -188,6 +206,9 @@ class BaseTrainer:
                 tokenizer=tokenizer,
                 max_length=self.token_length,
             ),
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
         )
 
         best_loss = 99999999999999999999999.0
@@ -195,13 +216,26 @@ class BaseTrainer:
             tr_losses = []
             val_losses = []
             for batch in tqdm(tr_dataloader):
-                input_ids, attention_mask, labels, _ = [
-                    b.to(self.device) if isinstance(b, Tensor) else b for b in batch
+                (
+                    input_ids1,
+                    input_ids2,
+                    attention_mask1,
+                    attention_mask2,
+                    labels,
+                    _,
+                    _,
+                ) = [
+                    b.to(self.device, non_blocking=True) if isinstance(b, Tensor) else b
+                    for b in batch
                 ]
                 optimizer.zero_grad()
 
                 outputs = model(
-                    input_ids=input_ids, attention_mask=attention_mask, labels=labels
+                    input_ids1=input_ids1,
+                    input_ids2=input_ids2,
+                    attention_mask1=attention_mask1,
+                    attention_mask2=attention_mask2,
+                    labels=labels,
                 )
                 tr_loss = outputs.loss
 
@@ -253,13 +287,14 @@ if __name__ == "__main__":
     # may use another model with smaller number of parameters (e.g., facebook/esm2_t6_8M_UR50D) to reduce memory usage.
     trainer = BaseTrainer(
         dataset="string-negatome",
+        min_confidence_pos=950,
         n_epochs=5,
         learning_rate=5e-5,
-        n_per_class_in_batch=16,
+        n_per_class_in_batch=12,
         token_length=512,
         pretrained_model="facebook/esm2_t30_150M_UR50D",
-        model_name="esm2_t30_150M_UR50D",
+        model_name="esm2_t30_150M_UR50D_stringnegatome_confidence950_fulltune",
         validation_period=1,
-        device="cuda:2" if torch.cuda.is_available() else "cpu",
+        device="cuda:1" if torch.cuda.is_available() else "cpu",
     )
     trainer.train()
