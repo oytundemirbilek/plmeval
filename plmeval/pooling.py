@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.nn import Conv1d, Linear, Module, ReLU
 
 
 @dataclass
@@ -13,7 +13,7 @@ class PetaHeadConfig:
     num_labels: int
 
 
-class MaskedConv1d(nn.Conv1d):
+class MaskedConv1d(Conv1d):
     def __init__(
         self,
         in_channels: int,
@@ -42,12 +42,14 @@ class MaskedConv1d(nn.Conv1d):
         return super().forward(x.transpose(1, 2)).transpose(1, 2)
 
 
-class Attention1dPooling(nn.Module):
+class Attention1dPooling(Module):
     def __init__(self, config: PetaHeadConfig) -> None:
         super().__init__()
         self.layer = MaskedConv1d(config.hidden_size, 1, 1)
 
-    def forward(self, x: Tensor, input_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, input_mask: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
         batch_size = x.shape[0]
         attn = self.layer(x, input_mask=input_mask)
         attn = attn.view(batch_size, -1)
@@ -57,47 +59,20 @@ class Attention1dPooling(nn.Module):
             else:
                 mask = input_mask.bool()
             attn = attn.masked_fill_(~mask, float("-inf"))
-        attn = F.softmax(attn, dim=-1).view(batch_size, -1, 1)
-        return (attn * x).sum(dim=1)
+        residue_weights = F.softmax(attn, dim=-1)
+        pooled = (residue_weights.unsqueeze(-1) * x).sum(dim=1)
+        return pooled, residue_weights
+        # attn = F.softmax(attn, dim=-1).view(batch_size, -1, 1)
+        # return (attn * x).sum(dim=1)
 
 
-class Attention1dPoolingProjection(nn.Module):
+class Attention1dPoolingProjection(Module):
     def __init__(self, config: PetaHeadConfig) -> None:
         super().__init__()
-        self.linear = nn.Linear(config.hidden_size, config.hidden_size)
-        self.relu = nn.ReLU()
-        self.final = nn.Linear(config.hidden_size, config.num_labels)
+        self.linear = Linear(config.hidden_size, config.hidden_size)
+        self.relu = ReLU()
+        self.final = Linear(config.hidden_size, config.num_labels)
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.relu(self.linear(x))
         return self.final(x)
-
-
-class Attention1dPoolingHead(nn.Module):
-    """Single-sequence path (non-PPI)."""
-
-    def __init__(self, config: PetaHeadConfig) -> None:
-        super().__init__()
-        self.attention1d = Attention1dPooling(config)
-        self.attention1d_projection = Attention1dPoolingProjection(config)
-
-    def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
-        mask = attention_mask.unsqueeze(-1)
-        pooled = self.attention1d(x, input_mask=mask)
-        return self.attention1d_projection(pooled)
-
-
-class Attention1dPPIHead(nn.Module):
-    """PPI path: pool each protein, sum pair embeddings, then project."""
-
-    def __init__(self, config: PetaHeadConfig) -> None:
-        super().__init__()
-        self.pooling = Attention1dPooling(config)
-        self.projection = Attention1dPoolingProjection(config)
-
-    def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
-        mask = attention_mask.unsqueeze(-1)
-        pooled = self.pooling(x, input_mask=mask)
-        batch_pairs = pooled.size(0) // 2
-        pair_repr = pooled.view(batch_pairs, 2, -1).sum(dim=1)
-        return self.projection(pair_repr)
