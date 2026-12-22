@@ -5,20 +5,25 @@ from __future__ import annotations
 import json
 import os
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score  # type: ignore[import-untyped]
 from torch import Tensor
 from torch.nn import Module
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import EsmForSequenceClassification, EsmTokenizer
+from transformers import EsmTokenizer
 
-from plmeval.dataset import DeepLocDataset, batch_collate_tokenize
+from plmeval.dataset import ProteinInteractionDataset, batch_collate_tokenize
+from plmeval.model import EsmForPPIPrediction
 
-DATASETS = {"deeploc": DeepLocDataset}
+DATASETS = {
+    "string-negatome": ProteinInteractionDataset,
+    "bernett-gold": ProteinInteractionDataset,
+}
 
 
 class BaseInferer:
@@ -27,11 +32,15 @@ class BaseInferer:
     def __init__(
         self,
         dataset: str,
-        model: Module | None = None,
-        model_path: str | None = None,
-        model_params: dict[str, Any] | None = None,
+        model_path: str,
+        model_params: dict[str, Any],
         out_path: str | None = None,
-        metric_name: str = "mock_loss",
+        interaction_type: Literal["physical", "regulatory"] = "physical",
+        min_confidence_pos: int = 700,
+        min_confidence_infer: int = 400,
+        max_confidence_infer: int = 700,
+        val_fraction: float = 0.1,
+        test_fraction: float = 0.4,
         random_seed: int = 0,
         device: str | None = None,
     ) -> None:
@@ -55,6 +64,12 @@ class BaseInferer:
             Metric to evaluate the test performance of the model.
         """
         self.dataset = dataset
+        self.interaction_type = interaction_type
+        self.min_confidence_pos = min_confidence_pos
+        self.min_confidence_infer = min_confidence_infer
+        self.max_confidence_infer = max_confidence_infer
+        self.val_fraction = val_fraction
+        self.test_fraction = test_fraction
         self.device = device
         if device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -66,22 +81,13 @@ class BaseInferer:
         self.model_params = model_params
         self.model: Module
         self.tokenizer: Module
-        if model is None:
-            if model_params is None:
-                raise ValueError("Specify a model or model params and its path.")
-            if model_path is None:
-                raise ValueError("Specify a model or model params and its path.")
-            self.model, self.tokenizer = self.load_model_from_file(
-                model_path=model_path, model_params=model_params, device=device
-            )
-
-        else:
-            self.model = model
-
+        self.model, self.tokenizer = self.load_model_from_file(
+            model_path=model_path, model_params=model_params, device=device
+        )
         self.dataset = dataset
 
     @torch.no_grad()
-    def run(self, mode: str = "test", current_fold: int = 0) -> Tensor:
+    def run(self, mode: str = "test") -> Tensor:
         """
         Run inference loop whether for testing purposes or in-production.
 
@@ -100,13 +106,14 @@ class BaseInferer:
         self.model.eval()
 
         test_dataset = DATASETS[self.dataset](
-            path_to_data="./datasets/deeploc_dataset_uniref50_check.csv",
-            mode=mode,  # either 'test' or 'inference'
-            test_fold=current_fold + 1,
-            current_fold=current_fold,
-            random_seed=self.random_seed,
+            path_to_pos_data=f"./datasets/string_ppi_human_{self.interaction_type}.csv",
+            path_to_neg_data="./datasets/negatome_with_string_ids_filled.csv",
+            mode="test",
+            min_confidence_pos=self.min_confidence_pos,
+            val_fraction=self.val_fraction,
+            test_fraction=self.test_fraction,
             device=self.device,
-            in_memory=True,  # Load all data into memory for faster training
+            random_seed=self.random_seed,
         )
         test_dataloader = DataLoader(
             test_dataset,
@@ -117,6 +124,9 @@ class BaseInferer:
                 tokenizer=self.tokenizer,
                 max_length=self.model_params["token_length"],
             ),
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
         )
 
         save_path = os.path.join("results")
@@ -126,33 +136,72 @@ class BaseInferer:
         test_losses = []
         preds_list: list = []
         labels_list: list = []
-        sample_ids_list: list = []
+        sample_ids1_list: list = []
+        sample_ids2_list: list = []
+        logits_list: list = []
         for batch in tqdm(test_dataloader):
-            input_ids, attention_mask, labels, sample_ids = [
-                b.to(self.device) if isinstance(b, Tensor) else b for b in batch
+            (
+                input_ids1,
+                input_ids2,
+                attention_mask1,
+                attention_mask2,
+                labels,
+                protein_ids1,
+                protein_ids2,
+            ) = [
+                b.to(self.device, non_blocking=True) if isinstance(b, Tensor) else b
+                for b in batch
             ]
 
             outputs = self.model(
-                input_ids=input_ids, attention_mask=attention_mask, labels=labels
+                input_ids1=input_ids1,
+                input_ids2=input_ids2,
+                attention_mask1=attention_mask1,
+                attention_mask2=attention_mask2,
+                labels=labels,
             )
-            if mode == "test":
-                test_loss = outputs.loss
-                test_losses.append(test_loss.detach())
+            test_loss = outputs.loss
+            test_losses.append(test_loss.detach())
 
+            labels = labels.squeeze(-1).long()
             # Get predictions
-            preds = torch.argmax(outputs.logits, dim=1)
+            preds = (outputs.logits.squeeze(-1) > 0).long()
             preds_list.extend(preds.cpu().detach().tolist())
-            labels_list.extend(labels.cpu().detach().tolist()[0])
-            sample_ids_list.extend(sample_ids)
+            labels_list.extend(labels.cpu().detach().tolist())
+            logits_list.extend(outputs.logits.squeeze(-1).cpu().detach().tolist())
+            sample_ids1_list.extend(protein_ids1)
+            sample_ids2_list.extend(protein_ids2)
+
+        all_preds = np.array(preds_list)
+        all_labels = np.array(labels_list)
+        all_logits = np.array(logits_list)
+        test_accuracy = accuracy_score(all_labels, all_preds)
+        test_f1_w = f1_score(all_labels, all_preds, average="weighted")
+        test_f1_mac = f1_score(all_labels, all_preds, average="macro")
+        test_f1_mic = f1_score(all_labels, all_preds, average="micro")
+        test_roc_auc = roc_auc_score(all_labels, all_logits)
+        test_conf_matrix = confusion_matrix(all_labels, all_preds)
+        print(
+            f"TEST Accuracy: {test_accuracy:.4f}, F1 Score (weighted): {test_f1_w:.4f}, "
+            + f"F1 Score (macro): {test_f1_mac:.4f}, Validation Loss: {torch.stack(test_losses).mean().item():.4f} "
+            + f"F1 Score (micro): {test_f1_mic:.4f}, ROC AUC: {test_roc_auc:.4f}, Confusion Matrix: \n{test_conf_matrix}"
+        )
 
         results_df = pd.DataFrame(
             {
-                "ACC": sample_ids_list,
-                "SolublePredicted": preds_list,
-                "SolubleLabel": labels_list,
+                "protein_id1": sample_ids1_list,
+                "protein_id2": sample_ids2_list,
+                "predicted": preds_list,
+                "label": labels_list,
+                "logit": logits_list,
             }
         )
-        results_df.to_csv(os.path.join(save_path, f"deeploc_predictions.csv"))
+        results_df.to_csv(
+            os.path.join(
+                save_path, f"{self.model_params['model_name']}_predictions.csv"
+            ),
+            index=False,
+        )
 
         self.model.train()
         return torch.stack(test_losses).cpu()
@@ -176,20 +225,34 @@ class BaseInferer:
         model: pytorch Module
             Pretrained model ready for inference, or continue training.
         """
-        tokenizer = EsmTokenizer.from_pretrained(model_params["pretrained_model"])
-        model = EsmForSequenceClassification.from_pretrained(model_path, num_labels=2)
+        tokenizer_path = os.path.join(model_path, "tokenizer")
+        model_load_path = os.path.join(model_path, "model")
+        tokenizer = EsmTokenizer.from_pretrained(tokenizer_path)
+        model = EsmForPPIPrediction.from_pretrained(model_load_path, num_labels=1)
         model.to(device)  # type: ignore[arg-type]
         return model, tokenizer
 
 
 if __name__ == "__main__":
-    with open("models/esm2_t30_150M_UR50D_params.json", encoding="utf-8") as f:
+    target_model_name = (
+        "esm2_t30_150M_UR50D_stringnegatome_phys_conf900_linearprobing_largercontext"
+    )
+    model_path = os.path.join("models", target_model_name)
+    model_params_path = os.path.join("models", f"{target_model_name}_params.json")
+    with open(model_params_path, encoding="utf-8") as f:
         model_params = json.load(f)
     print(f"Loaded model parameters: {model_params}")
     inferer = BaseInferer(
-        dataset="deeploc",
-        model_path="./models/esm2_t30_150M_UR50D/fold0_model",
+        dataset="string-negatome",
+        min_confidence_pos=900,
+        # min_confidence_infer=400,
+        # max_confidence_infer=700,
+        val_fraction=0.1,
+        test_fraction=0.4,
+        interaction_type="physical",
+        model_path=model_path,
         model_params=model_params,
         device="cuda:2" if torch.cuda.is_available() else "cpu",
     )
-    inferer.run(mode="test", current_fold=0)
+    avg_test_loss = inferer.run(mode="test")
+    print(f"Average test loss: {avg_test_loss.mean().item():.4f}")
