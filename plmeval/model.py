@@ -59,6 +59,8 @@ class EsmForPPIPrediction(EsmPreTrainedModel):
         self.config = config
 
         self.esm = EsmModel(config, add_pooling_layer=False)
+        # self.esm.requires_grad_(False)  # Freeze ESM model parameters
+        # self.esm.eval()  # Set ESM model to evaluation mode
         self.classifier = EsmClassificationHead(config)
         # self.classifier = Attention1dPoolingProjection(config)
         self.pooling = Attention1dPooling(config)
