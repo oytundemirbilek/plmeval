@@ -99,7 +99,8 @@ class ProteinInteractionDataset(Dataset):
         self.device = device
         self.random_seed = random_seed
 
-        self.sequence_map_df = pd.read_csv(PATH_TO_SEQUENCES, index_col=0)
+        self.seq_df = pd.read_csv(PATH_TO_SEQUENCES, index_col=0)
+        self.seq_df["sequence_length"] = self.seq_df["sequence"].str.len()
 
         if mode != "inference":
             self.pos_data = self.read_positive_data()
@@ -217,7 +218,8 @@ class ProteinInteractionDataset(Dataset):
 
     def read_negative_data(self) -> pd.DataFrame:
         if self.path_to_neg_data is not None:
-            return pd.read_csv(self.path_to_neg_data)
+            df = pd.read_csv(self.path_to_neg_data)
+            return self.filter_by_sequence_length(df)
         if self.mode == "inference":
             return pd.DataFrame(columns=["protein_id1", "protein_id2", "label"])
 
@@ -252,7 +254,8 @@ class ProteinInteractionDataset(Dataset):
 
         negative_data = pd.concat(sampled_pairs, ignore_index=True)
         negative_data["label"] = 0
-        return self.add_sequences(negative_data)
+        negative_data = self.add_sequences(negative_data)
+        return self.filter_by_sequence_length(negative_data)
 
     def read_positive_data(self) -> pd.DataFrame:
         """Read and store positive data in a pandas dataframe.
@@ -263,11 +266,12 @@ class ProteinInteractionDataset(Dataset):
             A dataframe stores the positive data.
         """
         df = pd.read_csv(self.path_to_pos_data)
-        return self.add_sequences(
+        df = self.add_sequences(
             df[df["combined_score"] >= self.min_confidence_pos]
             .sample(frac=1, random_state=self.random_seed)
             .reset_index(drop=True)
         )
+        return self.filter_by_sequence_length(df)
 
     def read_inference_data(self) -> pd.DataFrame:
         """Read and store inference data in a pandas dataframe.
@@ -278,16 +282,17 @@ class ProteinInteractionDataset(Dataset):
             A dataframe stores the inference data.
         """
         df = pd.read_csv(self.path_to_pos_data)
-        return self.add_sequences(
+        df = self.add_sequences(
             df[
                 (df["combined_score"] >= self.min_confidence_infer)
                 & (df["combined_score"] <= self.max_confidence_infer)
             ]
         )
+        return self.filter_by_sequence_length(df)
 
     def add_sequences(self, pairs_df: pd.DataFrame) -> pd.DataFrame:
         """Add the sequence of both proteins of every pair."""
-        sequence_of_protein = self.sequence_map_df["sequence"]
+        sequence_of_protein = self.seq_df["sequence"]
         return pairs_df.assign(
             protein_seq1=pairs_df["protein_id1"].map(sequence_of_protein),
             protein_seq2=pairs_df["protein_id2"].map(sequence_of_protein),
