@@ -17,16 +17,17 @@ from torch.nn import (
 
 class FullyConnected(Module):
     """
-    Performs part 1 of Contact Prediction Module. Takes embeddings from Projection module and produces broadcast tensor.
+    Part 1 of the contact prediction module.
 
-    Input embeddings of dimension :math:`d` are combined into a :math:`2d` length MLP input :math:`z_{cat}`, where :math:`z_{cat} = [z_0 \\ominus z_1 | z_0 \\odot z_1]`
+    Combines two projected embeddings of dimension ``d`` into a ``2d`` input
+    ``[|z0 - z1| ; z0 * z1]`` and convolves it into a broadcast tensor.
 
-    :param embed_dim: Output dimension of `dscript.models.embedding <#module-dscript.models.embedding>`_ model :math:`d` [default: 100]
-    :type embed_dim: int
-    :param hidden_dim: Hidden dimension :math:`h` [default: 50]
-    :type hidden_dim: int
-    :param activation: Activation function for broadcast tensor [default: torch.ReLU()]
-    :type activation: torch.Module
+    Parameters
+    ----------
+    embed_dim : int
+        Dimension ``d`` of each input embedding.
+    hidden_dim : int
+        Hidden dimension ``h`` of the broadcast tensor.
     """
 
     def __init__(self, embed_dim: int, hidden_dim: int) -> None:
@@ -40,12 +41,19 @@ class FullyConnected(Module):
 
     def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
-        :param z0: Projection module embedding :math:`(b \\times N \\times d)`
-        :type z0: torch.Tensor
-        :param z1: Projection module embedding :math:`(b \\times M \\times d)`
-        :type z1: torch.Tensor
-        :return: Predicted broadcast tensor :math:`(b \\times N \\times M \\times h)`
-        :rtype: torch.Tensor
+        Build the broadcast tensor from two projected embeddings.
+
+        Parameters
+        ----------
+        z0 : Tensor
+            Projected embedding of shape ``(b, N, d)``.
+        z1 : Tensor
+            Projected embedding of shape ``(b, M, d)``.
+
+        Returns
+        -------
+        Tensor
+            Broadcast tensor of shape ``(b, h, N, M)``.
         """
 
         # z0 is (b,N,d), z1 is (b,M,d)
@@ -72,16 +80,18 @@ class FullyConnected(Module):
 
 class ContactCNN(Module):
     """
-    Residue Contact Prediction Module. Takes embeddings from Projection module and produces contact map, output of Contact module.
+    Residue contact prediction module.
 
-    :param embed_dim: Output dimension of `dscript.models.embedding <#module-dscript.models.embedding>`_ model :math:`d` [default: 100]
-    :type embed_dim: int
-    :param hidden_dim: Hidden dimension :math:`h` [default: 50]
-    :type hidden_dim: int
-    :param width: Width of convolutional filter :math:`2w+1` [default: 7]
-    :type width: int
-    :param activation: Activation function for final contact map [default: torch.Sigmoid()]
-    :type activation: torch.Module
+    Turns two projected embeddings into a contact map.
+
+    Parameters
+    ----------
+    embed_dim : int
+        Dimension ``d`` of each input embedding.
+    hidden_dim : int, default=50
+        Hidden dimension ``h`` of the broadcast tensor.
+    width : int, default=7
+        Width of the convolutional filter.
     """
 
     def __init__(self, embed_dim: int, hidden_dim: int = 50, width: int = 7) -> None:
@@ -105,38 +115,55 @@ class ContactCNN(Module):
 
     def forward(self, z0: torch.Tensor, z1: torch.Tensor) -> torch.Tensor:
         """
-        :param z0: Projection module embedding :math:`(b \\times N \\times d)`
-        :type z0: torch.Tensor
-        :param z1: Projection module embedding :math:`(b \\times M \\times d)`
-        :type z1: torch.Tensor
-        :return: Predicted contact map :math:`(b \\times N \\times M)`
-        :rtype: torch.Tensor
+        Predict the contact map from two projected embeddings.
+
+        Parameters
+        ----------
+        z0 : Tensor
+            Projected embedding of shape ``(b, N, d)``.
+        z1 : Tensor
+            Projected embedding of shape ``(b, M, d)``.
+
+        Returns
+        -------
+        Tensor
+            Contact map of shape ``(b, 1, N, M)``.
         """
         C = self.cmap(z0, z1)
         return self.predict(C)
 
     def cmap(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
-        Calls `dscript.models.contact.FullyConnected <#module-dscript.models.contact.FullyConnected>`_.
+        Compute the broadcast tensor via ``FullyConnected``.
 
-        :param z0: Projection module embedding :math:`(b \\times N \\times d)`
-        :type z0: torch.Tensor
-        :param z1: Projection module embedding :math:`(b \\times M \\times d)`
-        :type z1: torch.Tensor
-        :return: Predicted contact broadcast tensor :math:`(b \\times N \\times M \\times h)`
-        :rtype: torch.Tensor
+        Parameters
+        ----------
+        z0 : Tensor
+            Projected embedding of shape ``(b, N, d)``.
+        z1 : Tensor
+            Projected embedding of shape ``(b, M, d)``.
+
+        Returns
+        -------
+        Tensor
+            Broadcast tensor of shape ``(b, h, N, M)``.
         """
         C = self.hidden(z0, z1)
         return C
 
     def predict(self, C: Tensor) -> Tensor:
         """
-        Predict contact map from broadcast tensor.
+        Predict the contact map from the broadcast tensor.
 
-        :param B: Predicted contact broadcast :math:`(b \\times N \\times M \\times h)`
-        :type B: torch.Tensor
-        :return: Predicted contact map :math:`(b \\times N \\times M)`
-        :rtype: torch.Tensor
+        Parameters
+        ----------
+        C : Tensor
+            Broadcast tensor of shape ``(b, h, N, M)``.
+
+        Returns
+        -------
+        Tensor
+            Contact map of shape ``(b, 1, N, M)``.
         """
 
         # S is (b,N,M)
@@ -148,16 +175,19 @@ class ContactCNN(Module):
 
 class FullyConnectedEmbed(Module):
     """
-    Protein Projection Module. Takes embedding from language model and outputs low-dimensional interaction aware projection.
+    Protein projection module.
 
-    :param nin: Size of language model output
-    :type nin: int
-    :param nout: Dimension of projection
-    :type nout: int
-    :param dropout: Proportion of weights to drop out [default: 0.5]
-    :type dropout: float
-    :param activation: Activation for linear projection model
-    :type activation: torch.Module
+    Projects a language model embedding down to a low-dimensional,
+    interaction-aware representation.
+
+    Parameters
+    ----------
+    nin : int
+        Size of the language model output.
+    nout : int
+        Dimension of the projection.
+    dropout : float, default=0.5
+        Proportion of weights to drop out.
     """
 
     def __init__(self, nin: int, nout: int, dropout: float = 0.5) -> None:
@@ -172,10 +202,17 @@ class FullyConnectedEmbed(Module):
 
     def forward(self, x: Tensor) -> Tensor:
         """
-        :param x: Input language model embedding :math:`(b \\times N \\times d_0)`
-        :type x: torch.Tensor
-        :return: Low dimensional projection of embedding
-        :rtype: torch.Tensor
+        Project a language model embedding.
+
+        Parameters
+        ----------
+        x : Tensor
+            Language model embedding of shape ``(b, N, d0)``.
+
+        Returns
+        -------
+        Tensor
+            Projected embedding of shape ``(b, N, d)``.
         """
         t = self.transform(x)
         t = self.activation(t)
@@ -192,29 +229,21 @@ class ModelInteraction(Module):
         gamma_init: float = 0,
     ) -> None:
         """
-        Main D-SCRIPT model. Contains an embedding and contact model and offers access to those models. Computes pooling operations on contact map to generate interaction probability.
+        Main D-SCRIPT model.
 
-        :param embedding: Embedding model
-        :type embedding: dscript.models.embedding.FullyConnectedEmbed
-        :param contact: Contact model
-        :type contact: dscript.models.contact.ContactCNN
-        :param use_cuda: Whether the model should be run on GPU
-        :type use_cuda: bool
-        :param do_w: whether to use the weighting matrix [default: True]
-        :type do_w: bool
-        :param do_sigmoid: whether to use a final sigmoid activation [default: True]
-        :type do_sigmoid: bool
-        :param do_pool: whether to do a local max-pool prior to the global pool
-        :type do_pool: bool
-        :param pool_size: width of max-pool [default 9]
-        :type pool_size: bool
-        :param theta_init: initialization value of :math:`\\theta` for weight matrix [default: 1]
-        :type theta_init: float
-        :param lambda_init: initialization value of :math:`\\lambda` for weight matrix [default: 0]
-        :type lambda_init: float
-        :param gamma_init: initialization value of :math:`\\gamma` for global pooling [default: 0]
-        :type gamma_init: float
+        Holds the projection and contact modules, and pools the contact map
+        into an interaction probability.
 
+        Parameters
+        ----------
+        embedding : FullyConnectedEmbed
+            Projection module.
+        contact : ContactCNN
+            Contact prediction module.
+        pool_size : int, default=9
+            Width of the max-pool.
+        gamma_init : float, default=0
+            Initial value of ``gamma`` for the global pooling threshold.
         """
         super().__init__()
         self.activation = Sigmoid()
@@ -232,7 +261,7 @@ class ModelInteraction(Module):
 
     def clip(self) -> None:
         """
-        Clamp model values
+        Clamp model values.
 
         :meta private:
         """
@@ -241,14 +270,19 @@ class ModelInteraction(Module):
 
     def cpred(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
-        Project down input language model embeddings into low dimension using projection module
+        Project both embeddings and predict their contact map.
 
-        :param z0: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z0: torch.Tensor
-        :param z1: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z1: torch.Tensor
-        :return: Predicted contact map :math:`(b \\times N \\times M)`
-        :rtype: torch.Tensor
+        Parameters
+        ----------
+        z0 : Tensor
+            Language model embedding of shape ``(b, N, d0)``.
+        z1 : Tensor
+            Language model embedding of shape ``(b, M, d0)``.
+
+        Returns
+        -------
+        Tensor
+            Contact map of shape ``(b, 1, N, M)``.
         """
         e0 = self.embedding(z0)
         e1 = self.embedding(z1)
@@ -259,14 +293,21 @@ class ModelInteraction(Module):
 
     def map_predict(self, z0: Tensor, z1: Tensor) -> tuple[Tensor, Tensor]:
         """
-        Project down input language model embeddings into low dimension using projection module
+        Predict the pooled contact map and the interaction probability.
 
-        :param z0: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z0: torch.Tensor
-        :param z1: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z1: torch.Tensor
-        :return: Predicted contact map, predicted probability of interaction :math:`(b \\times N \\times d_0), (1)`
-        :rtype: torch.Tensor, torch.Tensor
+        Parameters
+        ----------
+        z0 : Tensor
+            Language model embedding of shape ``(b, N, d0)``.
+        z1 : Tensor
+            Language model embedding of shape ``(b, M, d0)``.
+
+        Returns
+        -------
+        yhat : Tensor
+            Max-pooled contact map.
+        phat : Tensor
+            Scalar probability of interaction.
         """
         yhat = self.cpred(z0, z1)
 
@@ -300,11 +341,49 @@ class ModelInteraction(Module):
         return yhat, phat
 
     def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
+        """
+        Predict the probability that two proteins interact.
+
+        Parameters
+        ----------
+        z0 : Tensor
+            Language model embedding of shape ``(b, N, d0)``.
+        z1 : Tensor
+            Language model embedding of shape ``(b, M, d0)``.
+
+        Returns
+        -------
+        Tensor
+            Scalar probability of interaction.
+        """
         _, phat = self.map_predict(z0, z1)
         return phat
 
 
 class DSCRIPTModel(Module):
+    """
+    D-SCRIPT model built from its hyperparameters.
+
+    Parameters
+    ----------
+    emb_nin : int
+        Size of the language model output.
+    emb_nout : int
+        Dimension of the projection.
+    emb_dropout : float
+        Proportion of weights to drop out in the projection.
+    con_embed_dim : int
+        Dimension ``d`` of the contact module input.
+    con_hidden_dim : int
+        Hidden dimension ``h`` of the broadcast tensor.
+    con_width : int
+        Width of the convolutional filter.
+    pool_size : int, default=9
+        Width of the max-pool.
+    gamma_init : float, default=0
+        Initial value of ``gamma`` for the global pooling threshold.
+    """
+
     def __init__(
         self,
         emb_nin: int,
@@ -326,4 +405,19 @@ class DSCRIPTModel(Module):
         )
 
     def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
+        """
+        Predict the probability that two proteins interact.
+
+        Parameters
+        ----------
+        z0 : Tensor
+            Language model embedding of shape ``(b, N, d0)``.
+        z1 : Tensor
+            Language model embedding of shape ``(b, M, d0)``.
+
+        Returns
+        -------
+        Tensor
+            Scalar probability of interaction.
+        """
         return self.interaction(z0, z1)
