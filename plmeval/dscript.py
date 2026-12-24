@@ -1,10 +1,21 @@
 """Module containing the D-SCRIPT model and its components."""
 
 import torch
-import torch.nn as nn
+from torch import Tensor
+from torch.nn import (
+    BatchNorm2d,
+    Conv2d,
+    Dropout,
+    Linear,
+    MaxPool2d,
+    Module,
+    Parameter,
+    ReLU,
+    Sigmoid,
+)
 
 
-class FullyConnected(nn.Module):
+class FullyConnected(Module):
     """
     Performs part 1 of Contact Prediction Module. Takes embeddings from Projection module and produces broadcast tensor.
 
@@ -14,23 +25,20 @@ class FullyConnected(nn.Module):
     :type embed_dim: int
     :param hidden_dim: Hidden dimension :math:`h` [default: 50]
     :type hidden_dim: int
-    :param activation: Activation function for broadcast tensor [default: torch.nn.ReLU()]
-    :type activation: torch.nn.Module
+    :param activation: Activation function for broadcast tensor [default: torch.ReLU()]
+    :type activation: torch.Module
     """
 
-    def __init__(self, embed_dim, hidden_dim, activation=nn.ReLU()):
+    def __init__(self, embed_dim: int, hidden_dim: int) -> None:
         super().__init__()
 
         self.D = embed_dim
         self.H = hidden_dim
-        self.conv = nn.Conv2d(2 * self.D, self.H, 1)
-        self.batchnorm = nn.BatchNorm2d(self.H)
-        """
-        self.proj = nn.Linear(121, 100)
-        """
-        self.activation = activation
+        self.conv = Conv2d(2 * self.D, self.H, 1)
+        self.batchnorm = BatchNorm2d(self.H)
+        self.activation = ReLU()
 
-    def forward(self, z0, z1):
+    def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
         :param z0: Projection module embedding :math:`(b \\times N \\times d)`
         :type z0: torch.Tensor
@@ -62,7 +70,7 @@ class FullyConnected(nn.Module):
         return c
 
 
-class ContactCNN(nn.Module):
+class ContactCNN(Module):
     """
     Residue Contact Prediction Module. Takes embeddings from Projection module and produces contact map, output of Contact module.
 
@@ -72,21 +80,21 @@ class ContactCNN(nn.Module):
     :type hidden_dim: int
     :param width: Width of convolutional filter :math:`2w+1` [default: 7]
     :type width: int
-    :param activation: Activation function for final contact map [default: torch.nn.Sigmoid()]
-    :type activation: torch.nn.Module
+    :param activation: Activation function for final contact map [default: torch.Sigmoid()]
+    :type activation: torch.Module
     """
 
-    def __init__(self, embed_dim, hidden_dim=50, width=7, activation=nn.Sigmoid()):
+    def __init__(self, embed_dim: int, hidden_dim: int = 50, width: int = 7) -> None:
         super().__init__()
 
         self.hidden = FullyConnected(embed_dim, hidden_dim)
 
-        self.conv = nn.Conv2d(hidden_dim, 1, width, padding=width // 2)
-        self.batchnorm = nn.BatchNorm2d(1)
-        self.activation = activation
+        self.conv = Conv2d(hidden_dim, 1, width, padding=width // 2)
+        self.batchnorm = BatchNorm2d(1)
+        self.activation = Sigmoid()
         self.clip()
 
-    def clip(self):
+    def clip(self) -> None:
         """
         Force the convolutional layer to be transpose invariant.
 
@@ -95,7 +103,7 @@ class ContactCNN(nn.Module):
         w = self.conv.weight
         self.conv.weight.data[:] = 0.5 * (w + w.transpose(2, 3))
 
-    def forward(self, z0, z1):
+    def forward(self, z0: torch.Tensor, z1: torch.Tensor) -> torch.Tensor:
         """
         :param z0: Projection module embedding :math:`(b \\times N \\times d)`
         :type z0: torch.Tensor
@@ -107,7 +115,7 @@ class ContactCNN(nn.Module):
         C = self.cmap(z0, z1)
         return self.predict(C)
 
-    def cmap(self, z0, z1):
+    def cmap(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
         Calls `dscript.models.contact.FullyConnected <#module-dscript.models.contact.FullyConnected>`_.
 
@@ -121,7 +129,7 @@ class ContactCNN(nn.Module):
         C = self.hidden(z0, z1)
         return C
 
-    def predict(self, C):
+    def predict(self, C: Tensor) -> Tensor:
         """
         Predict contact map from broadcast tensor.
 
@@ -138,7 +146,7 @@ class ContactCNN(nn.Module):
         return s
 
 
-class FullyConnectedEmbed(nn.Module):
+class FullyConnectedEmbed(Module):
     """
     Protein Projection Module. Takes embedding from language model and outputs low-dimensional interaction aware projection.
 
@@ -149,20 +157,20 @@ class FullyConnectedEmbed(nn.Module):
     :param dropout: Proportion of weights to drop out [default: 0.5]
     :type dropout: float
     :param activation: Activation for linear projection model
-    :type activation: torch.nn.Module
+    :type activation: torch.Module
     """
 
-    def __init__(self, nin, nout, dropout=0.5, activation=nn.ReLU()):
+    def __init__(self, nin: int, nout: int, dropout: float = 0.5) -> None:
         super().__init__()
         self.nin = nin
         self.nout = nout
         self.dropout_p = dropout
 
-        self.transform = nn.Linear(nin, nout)
-        self.drop = nn.Dropout(p=self.dropout_p)
-        self.activation = activation
+        self.transform = Linear(nin, nout)
+        self.drop = Dropout(p=self.dropout_p)
+        self.activation = ReLU()
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         """
         :param x: Input language model embedding :math:`(b \\times N \\times d_0)`
         :type x: torch.Tensor
@@ -175,21 +183,14 @@ class FullyConnectedEmbed(nn.Module):
         return t
 
 
-class ModelInteraction(nn.Module):
+class ModelInteraction(Module):
     def __init__(
         self,
-        embedding,
-        contact,
-        use_cuda,
-        do_w=True,
-        # language_mod_size=25,
-        do_sigmoid=True,
-        do_pool=False,
-        pool_size=9,
-        theta_init=1,
-        lambda_init=0,
-        gamma_init=0,
-    ):
+        embedding: FullyConnectedEmbed,
+        contact: ContactCNN,
+        pool_size: int = 9,
+        gamma_init: float = 0,
+    ) -> None:
         """
         Main D-SCRIPT model. Contains an embedding and contact model and offers access to those models. Computes pooling operations on contact map to generate interaction probability.
 
@@ -216,66 +217,29 @@ class ModelInteraction(nn.Module):
 
         """
         super().__init__()
-        self.use_cuda = use_cuda
-        self.do_w = do_w
-        self.do_sigmoid = do_sigmoid
-        if do_sigmoid:
-            self.activation = LogisticActivation(x0=0.5, k=20)
+        self.activation = Sigmoid()
 
         self.embedding = embedding
         self.contact = contact
 
-        if self.do_w:
-            self.theta = nn.Parameter(torch.FloatTensor([theta_init]))
-            self.lambda_ = nn.Parameter(torch.FloatTensor([lambda_init]))
-
-        self.do_pool = do_pool
         self.pool_size = pool_size
-        self.maxPool = nn.MaxPool2d(pool_size, padding=pool_size // 2)
+        self.maxPool = MaxPool2d(pool_size, padding=pool_size // 2)
 
-        self.gamma = nn.Parameter(torch.FloatTensor([gamma_init]))
+        self.gamma = Parameter(torch.FloatTensor([gamma_init]))
+        # self.xx = Parameter(torch.arange(2000), requires_grad=False)
 
         self.clip()
 
-        self.xx = nn.Parameter(torch.arange(2000), requires_grad=False)
-
-    def clip(self):
+    def clip(self) -> None:
         """
         Clamp model values
 
         :meta private:
         """
         self.contact.clip()
-
-        if self.do_w:
-            self.theta.data.clamp_(min=0, max=1)
-            self.lambda_.data.clamp_(min=0)
-
         self.gamma.data.clamp_(min=0)
 
-    def embed(self, x):
-        """
-        Project down input language model embeddings into low dimension using projection module
-
-        :param z: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z: torch.Tensor
-        :return: D-SCRIPT projection :math:`(b \\times N \\times d)`
-        :rtype: torch.Tensor
-        """
-        if self.embedding is None:
-            return x
-        else:
-            return self.embedding(x)
-
-    def cpred(
-        self,
-        z0,
-        z1,
-        ### Foldseek embedding added
-        embed_foldseek=False,
-        f0=None,
-        f1=None,
-    ):
+    def cpred(self, z0: Tensor, z1: Tensor) -> Tensor:
         """
         Project down input language model embeddings into low dimension using projection module
 
@@ -286,35 +250,14 @@ class ModelInteraction(nn.Module):
         :return: Predicted contact map :math:`(b \\times N \\times M)`
         :rtype: torch.Tensor
         """
-        e0 = self.embed(z0)
-        e1 = self.embed(z1)
-
-        if embed_foldseek:
-            assert f0 is not None and f1 is not None
-            assert isinstance(f0, torch.Tensor) and isinstance(f1, torch.Tensor)
-            assert (
-                z0.get_device() == f0.get_device()
-                and z0.get_device() == f1.get_device()
-            )
-            assert f0.shape[1] == z0.shape[1] and f1.shape[1] == z1.shape[1]
-
-            # concatenate foldseek one hot embedding
-            e0 = torch.concat([e0, f0], dim=2)
-            e1 = torch.concat([e1, f1], dim=2)
+        e0 = self.embedding(z0)
+        e1 = self.embedding(z1)
 
         B = self.contact.cmap(e0, e1)
         C = self.contact.predict(B)
         return C
 
-    def map_predict(
-        self,
-        z0,
-        z1,
-        ### Foldseek embedding added
-        embed_foldseek=False,
-        f0=None,
-        f1=None,
-    ):
+    def map_predict(self, z0: Tensor, z1: Tensor) -> tuple[Tensor, Tensor]:
         """
         Project down input language model embeddings into low dimension using projection module
 
@@ -325,40 +268,27 @@ class ModelInteraction(nn.Module):
         :return: Predicted contact map, predicted probability of interaction :math:`(b \\times N \\times d_0), (1)`
         :rtype: torch.Tensor, torch.Tensor
         """
-        if embed_foldseek:
-            assert f0 is not None and f1 is not None
-            assert isinstance(f0, torch.Tensor) and isinstance(f1, torch.Tensor)
-            assert (
-                z0.get_device() == f0.get_device()
-                and z0.get_device() == f1.get_device()
-            )
-            assert f0.shape[1] == z0.shape[1] and f1.shape[1] == z1.shape[1]
+        yhat = self.cpred(z0, z1)
 
-        C = self.cpred(z0, z1, embed_foldseek, f0, f1)
+        # if self.do_w:
+        #     N, M = C.shape[2:]
 
-        if self.do_w:
-            N, M = C.shape[2:]
+        #     x1 = -1 * torch.square(
+        #         (self.xx[:N] + 1 - ((N + 1) / 2)) / (-1 * ((N + 1) / 2))
+        #     )
 
-            x1 = -1 * torch.square(
-                (self.xx[:N] + 1 - ((N + 1) / 2)) / (-1 * ((N + 1) / 2))
-            )
+        #     x2 = -1 * torch.square(
+        #         (self.xx[:M] + 1 - ((M + 1) / 2)) / (-1 * ((M + 1) / 2))
+        #     )
 
-            x2 = -1 * torch.square(
-                (self.xx[:M] + 1 - ((M + 1) / 2)) / (-1 * ((M + 1) / 2))
-            )
+        #     x1 = torch.exp(self.lambda_ * x1)
+        #     x2 = torch.exp(self.lambda_ * x2)
 
-            x1 = torch.exp(self.lambda_ * x1)
-            x2 = torch.exp(self.lambda_ * x2)
+        #     W = x1.unsqueeze(1) * x2
+        #     W = (1 - self.theta) * W + self.theta
+        #     yhat = C * W
 
-            W = x1.unsqueeze(1) * x2
-            W = (1 - self.theta) * W + self.theta
-            yhat = C * W
-
-        else:
-            yhat = C
-
-        if self.do_pool:
-            yhat = self.maxPool(yhat)
+        yhat = self.maxPool(yhat)
 
         # Mean of contact predictions where p_ij > mu + gamma*sigma
         mu = torch.mean(yhat)
@@ -366,65 +296,34 @@ class ModelInteraction(nn.Module):
         # Q = torch.relu(yhat - mu)
         Q = torch.relu(yhat - mu - (self.gamma * sigma))
         phat = torch.sum(Q) / (torch.sum(torch.sign(Q)) + 1)
-        if self.do_sigmoid:
-            phat = self.activation(phat).squeeze()
-        return C, phat
+        phat = self.activation(phat).squeeze()
+        return yhat, phat
 
-    def predict(self, z0, z1, embed_foldseek=False, f0=None, f1=None):
-        """
-        Project down input language model embeddings into low dimension using projection module
-
-        :param z0: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z0: torch.Tensor
-        :param z1: Language model embedding :math:`(b \\times N \\times d_0)`
-        :type z1: torch.Tensor
-        :return: Predicted probability of interaction
-        :rtype: torch.Tensor, torch.Tensor
-        """
-        _, phat = self.map_predict(z0, z1, embed_foldseek=embed_foldseek, f0=f0, f1=f1)
+    def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
+        _, phat = self.map_predict(z0, z1)
         return phat
 
-    def forward(self, z0, z1, embed_foldseek=False, f0=None, f1=None):
-        """
-        :meta private:
-        """
-        return self.predict(z0, z1, embed_foldseek=embed_foldseek, f0=f0, f1=f1)
 
-
-class DSCRIPTModel(nn.Module):
+class DSCRIPTModel(Module):
     def __init__(
         self,
-        emb_nin,
-        emb_nout,
-        emb_dropout,
-        con_embed_dim,
-        con_hidden_dim,
-        con_width,
-        use_cuda,
-        emb_activation=nn.ReLU(),
-        con_activation=nn.Sigmoid(),
-        do_w=True,
-        do_sigmoid=True,
-        do_pool=False,
-        pool_size=9,
-        theta_init=1,
-        lambda_init=0,
-        gamma_init=0,
-    ):
-        embedding = FullyConnectedEmbed(emb_nin, emb_nout, emb_dropout, emb_activation)
-        contact = ContactCNN(con_embed_dim, con_hidden_dim, con_width, con_activation)
+        emb_nin: int,
+        emb_nout: int,
+        emb_dropout: float,
+        con_embed_dim: int,
+        con_hidden_dim: int,
+        con_width: int,
+        pool_size: int = 9,
+        gamma_init: float = 0,
+    ) -> None:
+        embedding = FullyConnectedEmbed(emb_nin, emb_nout, emb_dropout)
+        contact = ContactCNN(con_embed_dim, con_hidden_dim, con_width)
         self.interaction = ModelInteraction(
             embedding=embedding,
             contact=contact,
-            use_cuda=use_cuda,
-            do_w=do_w,
-            do_sigmoid=do_sigmoid,
-            do_pool=do_pool,
             pool_size=pool_size,
-            theta_init=theta_init,
-            lambda_init=lambda_init,
             gamma_init=gamma_init,
         )
 
-    def forward(self, z0, z1, embed_foldseek=False, f0=None, f1=None):
-        return self.interaction(z0, z1, embed_foldseek=embed_foldseek, f0=f0, f1=f1)
+    def forward(self, z0: Tensor, z1: Tensor) -> Tensor:
+        return self.interaction(z0, z1)
