@@ -59,6 +59,7 @@ class ProteinInteractionDataset(Dataset):
         min_confidence_pos: float = 700,
         min_confidence_infer: float = 400,
         max_confidence_infer: float = 700,
+        max_sequence_length: int = 1024,
         mode: str = "inference",
         val_fraction: float = 0.10,
         test_fraction: float = 0.40,
@@ -90,6 +91,7 @@ class ProteinInteractionDataset(Dataset):
         self.min_confidence_pos = min_confidence_pos
         self.min_confidence_infer = min_confidence_infer
         self.max_confidence_infer = max_confidence_infer
+        self.max_sequence_length = max_sequence_length
         self.val_fraction = val_fraction
         self.test_fraction = test_fraction
         if device is None:
@@ -100,8 +102,8 @@ class ProteinInteractionDataset(Dataset):
         self.sequence_map_df = pd.read_csv(PATH_TO_SEQUENCES, index_col=0)
 
         if mode != "inference":
-            self.neg_data = self.read_negative_data()
             self.pos_data = self.read_positive_data()
+            self.neg_data = self.read_negative_data()
             self.proteins_combined = self.combine_positive_negative_ids()
             self.n_pairs_total = self.get_number_of_protein_pairs()
             self.n_proteins_total = self.get_number_of_proteins()
@@ -214,18 +216,43 @@ class ProteinInteractionDataset(Dataset):
         return len(self.pos_data) + len(self.neg_data)
 
     def read_negative_data(self) -> pd.DataFrame:
-        """Read and store negative data in a pandas dataframe.
+        if self.path_to_neg_data is not None:
+            return pd.read_csv(self.path_to_neg_data)
+        if self.mode == "inference":
+            return pd.DataFrame(columns=["protein_id1", "protein_id2", "label"])
 
-        Returns
-        -------
-        neg_data: pandas dataframe
-            A dataframe stores the negative data.
-        """
-        if self.path_to_neg_data is None:
-            raise ValueError(
-                "path_to_neg_data must be provided when mode is not 'inference'."
+        all_proteins = pd.Series(
+            pd.unique(
+                pd.concat([self.pos_data["protein_id1"], self.pos_data["protein_id2"]])
             )
-        return pd.read_csv(self.path_to_neg_data)
+        )
+        degree = all_proteins.map(
+            pd.concat(
+                [self.pos_data["protein_id1"], self.pos_data["protein_id2"]]
+            ).value_counts()
+        )
+        rng = np.random.default_rng(0)
+        sampled_pairs: list[pd.DataFrame] = []
+
+        for protein_id, group in self.pos_data.groupby("protein_id1"):
+            is_candidate = ~all_proteins.isin(group["protein_id2"]) & (
+                all_proteins != protein_id
+            )
+            sample_pool = all_proteins[is_candidate]
+            pool_weights = degree[is_candidate].to_numpy()
+            partners = rng.choice(
+                sample_pool.to_numpy(),
+                size=min(len(group), len(sample_pool)),
+                replace=False,
+                p=pool_weights / pool_weights.sum(),
+            )
+            sampled_pairs.append(
+                pd.DataFrame({"protein_id1": protein_id, "protein_id2": partners})
+            )
+
+        negative_data = pd.concat(sampled_pairs, ignore_index=True)
+        negative_data["label"] = 0
+        return self.add_sequences(negative_data)
 
     def read_positive_data(self) -> pd.DataFrame:
         """Read and store positive data in a pandas dataframe.
@@ -265,6 +292,13 @@ class ProteinInteractionDataset(Dataset):
             protein_seq1=pairs_df["protein_id1"].map(sequence_of_protein),
             protein_seq2=pairs_df["protein_id2"].map(sequence_of_protein),
         )
+
+    def filter_by_sequence_length(self, pairs_df: pd.DataFrame) -> pd.DataFrame:
+        """Filter pairs by sequence length."""
+        return pairs_df[
+            (pairs_df["protein_seq1"].str.len() <= self.max_sequence_length)
+            & (pairs_df["protein_seq2"].str.len() <= self.max_sequence_length)
+        ]
 
     def assign_pairs_to_split(
         self, pairs_df: pd.DataFrame, selected_ids: np.ndarray
