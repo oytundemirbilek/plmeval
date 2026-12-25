@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import torch.nn.functional as F
 from torch import Tensor
-from torch.nn import Conv1d, Linear, Module, ReLU
+from torch.nn import Bilinear, Conv1d, LayerNorm, Linear, Module, Tanh
 from transformers.models.esm.configuration_esm import EsmConfig
 
 
@@ -59,7 +59,7 @@ class Attention1dPooling(Module):
                 mask = input_mask.view(batch_size, -1).bool()
             else:
                 mask = input_mask.bool()
-            attn = attn.masked_fill_(~mask, float("-inf"))
+            attn = attn.masked_fill(~mask, float("-inf"))
         residue_weights = F.softmax(attn, dim=-1)
         pooled = (residue_weights.unsqueeze(-1) * x).sum(dim=1)
         return pooled, residue_weights
@@ -70,11 +70,16 @@ class Attention1dPooling(Module):
 class Attention1dPoolingProjection(Module):
     def __init__(self, config: EsmConfig) -> None:
         super().__init__()
-        self.linear = Linear(config.hidden_size, config.hidden_size)
-        self.relu = ReLU()
+        self.bilinear = Bilinear(config.hidden_size, config.hidden_size, 32)
+        self.norm = LayerNorm(32)
+        self.tanh = Tanh()
         if config.num_labels is not None:
-            self.final = Linear(config.hidden_size, config.num_labels)
+            self.final = Linear(32, config.num_labels)
 
-    def forward(self, x: Tensor) -> Tensor:
-        x = self.relu(self.linear(x))
+    def forward(self, x1: Tensor, x2: Tensor, symmetric: bool = True) -> Tensor:
+        if symmetric:
+            x = 0.5 * (self.bilinear(x1, x2) + self.bilinear(x2, x1))
+        else:
+            x = self.bilinear(x1, x2)
+        x = self.tanh(self.norm(x))
         return self.final(x)

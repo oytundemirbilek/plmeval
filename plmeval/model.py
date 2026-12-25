@@ -1,53 +1,51 @@
-""""""
+"""Module containing the ESM2-based protein pair interaction prediction model."""
 
+import math
 from typing import Any
 
 from torch import LongTensor, Tensor
-from torch.nn import BCEWithLogitsLoss
+from torch.nn import BCEWithLogitsLoss, Bilinear, Module
 from transformers.modeling_outputs import SequenceClassifierOutput
 from transformers.models.esm.configuration_esm import EsmConfig
-from transformers.models.esm.modeling_esm import (
-    EsmClassificationHead,
-    EsmModel,
-    EsmPreTrainedModel,
-)
+from transformers.models.esm.modeling_esm import EsmModel, EsmPreTrainedModel
 from transformers.utils.generic import can_return_tuple
 
 from plmeval.pooling import Attention1dPooling, Attention1dPoolingProjection
 
-# BaseModelOutputWithCrossAttentions,
-# BaseModelOutputWithPoolingAndCrossAttentions,
-# MaskedLMOutput,
+
+class PPIPredictionHead(Module):
+    """Protein pair interaction prediction head."""
+
+    def __init__(self, config: EsmConfig) -> None:
+        super().__init__()
+        self.classifier = Attention1dPoolingProjection(config)
+        self.pooling = Attention1dPooling(config)
+
+    def forward(
+        self, x1: Tensor, x2: Tensor, mask1: Tensor, mask2: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        pooled1, residue_weights1 = self.pooling(x1, mask1.unsqueeze(-1))
+        pooled2, residue_weights2 = self.pooling(x2, mask2.unsqueeze(-1))
+        logits = self.classifier(pooled1, pooled2)
+        return logits, residue_weights1, residue_weights2
 
 
-# class Attention1dPoolingHead(nn.Module):
-#     """Single-sequence path (non-PPI)."""
+class ProtT5PPIPredictionHead(Module):
+    """Protein pair interaction prediction head using ProtT5 embeddings."""
 
-#     def __init__(self, config: PetaHeadConfig) -> None:
-#         super().__init__()
-#         self.attention1d = Attention1dPooling(config)
-#         self.attention1d_projection = Attention1dPoolingProjection(config)
-
-#     def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
-#         mask = attention_mask.unsqueeze(-1)
-#         pooled = self.attention1d(x, input_mask=mask)
-#         return self.attention1d_projection(pooled)
+    def __init__(self, config: EsmConfig) -> None:
+        super().__init__()
+        config.hidden_size = 1024
+        self.predictor = PPIPredictionHead(config)
 
 
-# class Attention1dPPIHead(nn.Module):
-#     """PPI path: pool each protein, sum pair embeddings, then project."""
+class AaOntologyPPIPredictionHead(Module):
+    """Protein pair interaction prediction head using amino acid ontology scales."""
 
-#     def __init__(self, config: PetaHeadConfig) -> None:
-#         super().__init__()
-#         self.pooling = Attention1dPooling(config)
-#         self.projection = Attention1dPoolingProjection(config)
-
-#     def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
-#         mask = attention_mask.unsqueeze(-1)
-#         pooled = self.pooling(x, input_mask=mask)
-#         batch_pairs = pooled.size(0) // 2
-#         pair_repr = pooled.view(batch_pairs, 2, -1).sum(dim=1)
-#         return self.projection(pair_repr)
+    def __init__(self, config: EsmConfig) -> None:
+        super().__init__()
+        config.hidden_size = 532
+        self.predictor = PPIPredictionHead(config)
 
 
 class EsmForPPIPrediction(EsmPreTrainedModel):
@@ -61,11 +59,19 @@ class EsmForPPIPrediction(EsmPreTrainedModel):
         self.esm = EsmModel(config, add_pooling_layer=False)
         # self.esm.requires_grad_(False)  # Freeze ESM model parameters
         # self.esm.eval()  # Set ESM model to evaluation mode
-        self.classifier = EsmClassificationHead(config)
-        # self.classifier = Attention1dPoolingProjection(config)
-        self.pooling = Attention1dPooling(config)
+        # self.classifier = EsmClassificationHead(config)
+        self.predictor = PPIPredictionHead(config)
 
         self.post_init()
+
+    def _init_weights(self, module: Module) -> None:
+        if isinstance(module, Bilinear):
+            bound = 1 / math.sqrt(module.weight.size(1))
+            module.weight.data.uniform_(-bound, bound)
+            if module.bias is not None:
+                module.bias.data.uniform_(-bound, bound)
+        else:
+            super()._init_weights(module)
 
     @can_return_tuple
     def forward(
@@ -95,18 +101,11 @@ class EsmForPPIPrediction(EsmPreTrainedModel):
             inputs_embeds=inputs_embeds2,
             **kwargs,
         )
-        # CLS token representation is at index 0
-        # sequence_output = outputs1[0] + outputs2[0]
-        # Attention pooling
-        pooled1, residue_weights1 = self.pooling(
-            outputs1[0], attention_mask1.unsqueeze(-1)
-        )
-        pooled2, residue_weights2 = self.pooling(
-            outputs2[0], attention_mask2.unsqueeze(-1)
-        )
-        sequence_output = (pooled1 + pooled2).unsqueeze(1)
 
-        logits = self.classifier(sequence_output)
+        logits, _, _ = self.predictor(
+            outputs1[0], outputs2[0], attention_mask1, attention_mask2
+        )
+
         if labels is None:
             return SequenceClassifierOutput(
                 loss=None,
@@ -130,7 +129,7 @@ if __name__ == "__main__":
 
     tokenizer = EsmTokenizer.from_pretrained("facebook/esm2_t30_150M_UR50D")
     model = EsmForPPIPrediction.from_pretrained(
-        "facebook/esm2_t30_150M_UR50D", num_labels=2
+        "facebook/esm2_t30_150M_UR50D", num_labels=1
     )
 
     seq1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
@@ -148,7 +147,7 @@ if __name__ == "__main__":
         input_ids2=inputs2["input_ids"],
         attention_mask1=inputs1["attention_mask"],
         attention_mask2=inputs2["attention_mask"],
-        labels=Tensor([[1.0, 0.0], [0.0, 1.0]]),
+        labels=Tensor([[1.0], [0.0]]),
     )
     outputs_single = model(
         input_ids1=inputs_single1["input_ids"],
