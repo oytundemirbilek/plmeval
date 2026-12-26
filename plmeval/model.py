@@ -24,28 +24,52 @@ class PPIPredictionHead(Module):
     def forward(
         self, x1: Tensor, x2: Tensor, mask1: Tensor, mask2: Tensor
     ) -> tuple[Tensor, Tensor, Tensor]:
+        # print(f"x1 shape: {x1.shape}, x2 shape: {x2.shape}")
+        # print(f"mask1 shape: {mask1.shape}, mask2 shape: {mask2.shape}")
         pooled1, residue_weights1 = self.pooling(x1, mask1.unsqueeze(-1))
         pooled2, residue_weights2 = self.pooling(x2, mask2.unsqueeze(-1))
         logits = self.classifier(pooled1, pooled2)
         return logits, residue_weights1, residue_weights2
 
 
-class ProtT5PPIPredictionHead(Module):
-    """Protein pair interaction prediction head using ProtT5 embeddings."""
+class EmbeddingsForPPIPrediction(Module):
+    """Protein pair interaction prediction head."""
 
     def __init__(self, config: EsmConfig) -> None:
         super().__init__()
-        config.hidden_size = 1024
         self.predictor = PPIPredictionHead(config)
 
-
-class AaOntologyPPIPredictionHead(Module):
-    """Protein pair interaction prediction head using amino acid ontology scales."""
-
-    def __init__(self, config: EsmConfig) -> None:
-        super().__init__()
-        config.hidden_size = 532
-        self.predictor = PPIPredictionHead(config)
+    @can_return_tuple
+    def forward(
+        self,
+        input_ids1: LongTensor,
+        input_ids2: LongTensor,
+        attention_mask1: Tensor,
+        attention_mask2: Tensor,
+        labels: Tensor | None = None,
+    ) -> tuple | SequenceClassifierOutput:
+        logits, residue_weights1, residue_weights2 = self.predictor(
+            input_ids1,
+            input_ids2,
+            attention_mask1.squeeze(-1),
+            attention_mask2.squeeze(-1),
+        )
+        if labels is None:
+            return SequenceClassifierOutput(
+                loss=None,
+                logits=logits,
+                # hidden_states=outputs1.hidden_states,
+                attentions=residue_weights1,
+            )
+        else:
+            loss_fct = BCEWithLogitsLoss()
+            loss = loss_fct(logits, labels)
+            return SequenceClassifierOutput(
+                loss=loss,
+                logits=logits,
+                # hidden_states=outputs1.hidden_states,
+                attentions=residue_weights2,
+            )
 
 
 class EsmForPPIPrediction(EsmPreTrainedModel):
