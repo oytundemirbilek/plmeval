@@ -4,19 +4,39 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from functools import lru_cache
 
+import h5py  # type: ignore[import-untyped]
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split  # type: ignore[import-untyped]
 from torch import Tensor
 from torch.nn import Module
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 ROOT_PATH = os.path.dirname(__file__)
 DATA_PATH = os.path.join(ROOT_PATH, "..", "datasets")
 PATH_TO_SEQUENCES = os.path.join(DATA_PATH, "string_human_sequences.csv")
+PATH_TO_AA_SCALES = os.path.join(DATA_PATH, "aaontology_scales_raw.csv")
+PATH_TO_PROTT5 = os.path.join(DATA_PATH, "string_human_sequence_embeddings_protT5.h5")
 COLUMN_NAMES = ["protein_id1", "protein_id2", "protein_seq1", "protein_seq2", "label"]
+
+# substitutes:
+# "U": ("C",),
+# "O": ("K",),
+# "B": ("D", "N"),
+# "Z": ("E", "Q"),
+# "J": ("I", "L"),
+aa_scales_df = pd.read_csv(PATH_TO_AA_SCALES, index_col=0)
+aa_scales_df.loc["B"] = (aa_scales_df.loc["D"] + aa_scales_df.loc["N"]) / 2
+aa_scales_df.loc["Z"] = (aa_scales_df.loc["E"] + aa_scales_df.loc["Q"]) / 2
+aa_scales_df.loc["J"] = (aa_scales_df.loc["I"] + aa_scales_df.loc["L"]) / 2
+mean_values = aa_scales_df.mean(axis=0)
+std_values = aa_scales_df.std(axis=0)
+aa_scales_df = (aa_scales_df - mean_values) / std_values
+aa_scales_df.loc["X"] = 0.1
 
 
 def batch_collate_tokenize(
@@ -43,6 +63,103 @@ def batch_collate_tokenize(
         inputs2["input_ids"],
         inputs1["attention_mask"],
         inputs2["attention_mask"],
+        torch.tensor(labels, dtype=torch.float32).unsqueeze(-1),
+        list(ids1),
+        list(ids2),
+    )
+
+
+@lru_cache(maxsize=1)
+def _prott5_index() -> dict[str, int]:
+    """Map every protein ID to its row in the HDF5 file, built once."""
+    with h5py.File(PATH_TO_PROTT5, "r") as h5_file:
+        return {pid: i for i, pid in enumerate(h5_file["proteins"].asstr()[:])}
+
+
+def lookup_prott5_embedding(protein_id: str) -> np.ndarray:
+    """Look up the ProtT5 embedding for a given protein ID."""
+    index = _prott5_index()
+    if protein_id not in index:
+        raise KeyError(f"Protein {protein_id} not found")
+
+    with h5py.File(PATH_TO_PROTT5, "r") as h5_file:
+        embedding: np.ndarray = h5_file["embeddings"][index[protein_id]]
+
+    return embedding
+
+
+def lookup_aascales_embedding(sequence: str) -> np.ndarray:
+    """Look up the AA scales embedding for a given protein sequence."""
+    aa_scales_dict = aa_scales_df.to_dict(orient="index")
+    embedding = np.array([list(aa_scales_dict[aa].values()) for aa in sequence])
+    return embedding
+
+
+def batch_collate_prott5(
+    batch: list[tuple[str, str, object, object, float]],
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, list[str], list[str]]:
+    """Definition of how the batched data will be treated."""
+    ids1, ids2, _, _, labels = zip(*batch, strict=True)
+
+    embeddings1 = [
+        torch.from_numpy(lookup_prott5_embedding(protein_id)).float()
+        for protein_id in ids1
+    ]
+    embeddings2 = [
+        torch.from_numpy(lookup_prott5_embedding(protein_id)).float()
+        for protein_id in ids2
+    ]
+
+    lengths1 = torch.tensor([embedding.shape[0] for embedding in embeddings1])
+    lengths2 = torch.tensor([embedding.shape[0] for embedding in embeddings2])
+
+    padded1 = pad_sequence(embeddings1, batch_first=True)
+    padded2 = pad_sequence(embeddings2, batch_first=True)
+
+    mask1 = torch.arange(padded1.shape[1])[None, :] < lengths1[:, None]
+    mask2 = torch.arange(padded2.shape[1])[None, :] < lengths2[:, None]
+
+    return (
+        padded1,
+        padded2,
+        mask1.unsqueeze(-1).to(padded1.dtype),
+        mask2.unsqueeze(-1).to(padded2.dtype),
+        torch.tensor(labels, dtype=torch.float32).unsqueeze(-1),
+        list(ids1),
+        list(ids2),
+    )
+
+
+def batch_collate_aascales(
+    batch: list[tuple[str, str, object, object, float]],
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, list[str], list[str]]:
+    """Definition of how the batched data will be treated."""
+    ids1, ids2, sequences1, sequences2, labels = zip(*batch, strict=True)
+
+    embeddings1 = [
+        torch.tensor(lookup_aascales_embedding(sequence)).float()
+        for sequence in sequences1
+    ]
+    embeddings2 = [
+        torch.tensor(lookup_aascales_embedding(sequence)).float()
+        for sequence in sequences2
+    ]
+
+    # Convert sequences to one-hot encoded tensors
+    lengths1 = torch.tensor([embedding.shape[0] for embedding in embeddings1])
+    lengths2 = torch.tensor([embedding.shape[0] for embedding in embeddings2])
+
+    padded1 = pad_sequence(embeddings1, batch_first=True)
+    padded2 = pad_sequence(embeddings2, batch_first=True)
+
+    mask1 = torch.arange(padded1.shape[1])[None, :] < lengths1[:, None]
+    mask2 = torch.arange(padded2.shape[1])[None, :] < lengths2[:, None]
+
+    return (
+        padded1,
+        padded2,
+        mask1.unsqueeze(-1).to(padded1.dtype),
+        mask2.unsqueeze(-1).to(padded2.dtype),
         torch.tensor(labels, dtype=torch.float32).unsqueeze(-1),
         list(ids1),
         list(ids2),
@@ -445,4 +562,16 @@ if __name__ == "__main__":
         f"Interaction: {id1}-{id2} Label: {label}, \n"
         f"Sequence1: {seq1}, \n"
         f"Sequence2: {seq2}, \n"
+    )
+
+    tr_dataloader2 = DataLoader(
+        tr_dataset, batch_sampler=sampler, collate_fn=batch_collate_aascales
+    )
+    embed1, embed2, mask1, mask2, label, id1, id2 = next(iter(tr_dataloader2))
+    print(
+        f"Interaction: {id1}-{id2} Label: {label}, \n"
+        f"Embed1 shape: {embed1.shape}, \n"
+        f"Embed2 shape: {embed2.shape}, \n"
+        f"Mask1 shape: {mask1.shape}, \n"
+        f"Mask2 shape: {mask2.shape}, \n"
     )
